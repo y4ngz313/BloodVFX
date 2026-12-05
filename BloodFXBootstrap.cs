@@ -1,11 +1,10 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
-using System.Text;
-using BepInEx;
+using BepInEx.Bootstrap;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using HarmonyLib;
+using UnityEngine.SceneManagement;
 
 namespace Y4NGZCompany.Experience.BloodFX
 {
@@ -15,7 +14,7 @@ namespace Y4NGZCompany.Experience.BloodFX
     /// </summary>
     public static class BloodFXBootstrap
     {
-        private const string ConfigSection = "08 - Blood FX";
+        private static string _configFileName;
 
         internal static ManualLogSource Log { get; private set; }
 
@@ -23,16 +22,46 @@ namespace Y4NGZCompany.Experience.BloodFX
         internal static ConfigEntry<int> WorldDecalCap { get; private set; }
         internal static ConfigEntry<int> BodyDecalCap { get; private set; }
         internal static ConfigEntry<int> CreatureBodyDecalCap { get; private set; }
-        internal static ConfigEntry<int> FinisherBodyDecalCap { get; private set; }
         internal static ConfigEntry<bool> EnableBundyDamageBlood { get; private set; }
         internal static ConfigEntry<float> IntensityMultiplier { get; private set; }
+        internal static ConfigEntry<float> BloodShine { get; private set; }
         internal static ConfigEntry<float> DecalFadeSeconds { get; private set; }
         internal static ConfigEntry<float> MaxEventsPerSecond { get; private set; }
         internal static ConfigEntry<float> MaxViewerDistance { get; private set; }
         internal static ConfigEntry<bool> SuppressVanillaBlood { get; private set; }
         internal static ConfigEntry<bool> DebugLogging { get; private set; }
         internal static ConfigEntry<bool> EnableDecalsOnRoomMaterials { get; private set; }
-        internal static ConfigEntry<bool> IsolateBodyDecalsOnDecalLayer { get; private set; }
+
+        // Gore deaths and bloody footprints. Gore settings are the host's: it decides the policy
+        // every peer follows (see BloodFXNet).
+        internal static ConfigEntry<string> GoreDeaths { get; private set; }
+        internal static ConfigEntry<string> GibDeathCauses { get; private set; }
+        internal static ConfigEntry<float> GibPieceLifetimeSeconds { get; private set; }
+        internal static ConfigEntry<bool> HeadCanBePickedUp { get; private set; }
+
+        // Gore rules (death chance, partial rules, one kind and chance per killer source): the
+        // host's, read only while 'Gore Deaths' is Custom and carried to every peer in its policy.
+        internal static BloodFXGibRuleConfig GibRuleConfig { get; private set; }
+
+        // Impact tears (velocity, window, max limbs): the host's, read only while 'Gore Deaths' is Custom.
+        internal static BloodFXGibImpactConfig GibImpactConfig { get; private set; }
+
+        internal static ConfigEntry<int> GibSurvivorPieces { get; private set; }
+        internal static ConfigEntry<int> GibChunkPieces { get; private set; }
+        internal static ConfigEntry<float> GibAudioVolume { get; private set; }
+        internal static ConfigEntry<bool> GibBloodPlume { get; private set; }
+        internal static ConfigEntry<bool> BloodyFootprintsEnabled { get; private set; }
+        internal static ConfigEntry<float> FootprintLifetimeSeconds { get; private set; }
+        internal static ConfigEntry<int> FootprintBudget { get; private set; }
+        internal static ConfigEntry<int> FootprintStepsFromWound { get; private set; }
+        internal static ConfigEntry<int> FootprintStepsFromPool { get; private set; }
+
+        // #1439 sustained creature streams. Local, cosmetic, per-machine settings.
+        internal static ConfigEntry<bool> CreatureStreamsEnabled { get; private set; }
+        internal static ConfigEntry<int> CreatureStreamsPerCreature { get; private set; }
+        internal static ConfigEntry<int> CreatureStreamsMax { get; private set; }
+        internal static ConfigEntry<int> CreatureStreamDecalStreams { get; private set; }
+        internal static ConfigEntry<float> CreatureStreamEmissionMultiplier { get; private set; }
 
         // ------------------------------------------------------------- public scalars
         //
@@ -63,8 +92,15 @@ namespace Y4NGZCompany.Experience.BloodFX
         internal static void Initialize(ConfigFile config, ManualLogSource logger, Harmony harmony)
         {
             Log = logger;
-            TryImportLegacyConfig(config);
+            // #1789: a faulting gore-signal listener's one warning goes to this plugin's log.
+            BloodFXGoreSignal.WarningSink = message => Log?.LogWarning(message);
+            BloodFXConfigMigration.MigrateSafely(config, logger);
             BindConfig(config);
+
+            // BloodVFXTweaks loads after this plugin, so the chainloader lists it only once every
+            // plugin is in: the first scene load asks, whether or not blood effects are on.
+            _configFileName = Path.GetFileName(config.ConfigFilePath);
+            SceneManager.sceneLoaded += WarnIfTweaksLoaded;
 
             if (!Enabled.Value)
             {
@@ -73,205 +109,237 @@ namespace Y4NGZCompany.Experience.BloodFX
             }
 
             harmony.PatchAll(typeof(BloodFXPatches));
-            harmony.PatchAll(typeof(BloodFXRoundLifecyclePatches));
+            BloodFXRoundLifecyclePatches.Install(harmony);
             harmony.PatchAll(typeof(BloodFXDecalShieldPatches));
+            TryPatchNetwork(harmony);
+            BloodFXGibNetwork.Install(harmony);
+            BloodFXHeadBodyHost.Install(harmony);
+            BloodFXGibPrewarm.Install(harmony);
+            BloodFXCreaturePrewarm.Install(harmony);
+            BloodFXFootprints.Initialize(harmony);
+            BloodShine.SettingChanged += (sender, args) => BloodFXBloodShine.Apply();
 
             Log?.LogInfo(
                 "[Y4NGZCompany.BloodFX] Ready: " +
                 $"worldDecalCap={WorldDecalCap.Value}, bodyDecalCap={BodyDecalCap.Value}, " +
                 $"creatureBodyDecalCap={CreatureBodyDecalCap.Value}, " +
-                $"finisherBodyDecalCap={FinisherBodyDecalCap.Value}, " +
                 $"bundyDamageBlood={EnableBundyDamageBlood.Value}, " +
-                $"intensity={IntensityMultiplier.Value}, decalFadeSeconds={DecalFadeSeconds.Value}, "
+                $"intensity={IntensityMultiplier.Value}, bloodShine={BloodShine.Value}, decalFadeSeconds={DecalFadeSeconds.Value}, "
                 + $"maxEventsPerSecond={MaxEventsPerSecond.Value}, " +
                 $"maxViewerDistance={MaxViewerDistance.Value}, " +
                 $"suppressVanillaBlood={SuppressVanillaBlood.Value}, " +
-                $"debugLogging={DebugLogging.Value}.");
+                $"debugLogging={DebugLogging.Value}, " +
+                $"goreDeaths='{GoreDeaths.Value}', " +
+                (BloodFXGoreDeaths.Parse(GoreDeaths.Value) == BloodFXGoreDeathsMode.Custom
+                    ? $"gibDeathCauses='{GibDeathCauses.Value}', {GibRuleConfig.Describe()}, {GibImpactConfig.Describe()}, "
+                    : string.Empty) +
+                $"gibPieceLifetimeSeconds={GibPieceLifetimeSeconds.Value}, headCanBePickedUp={HeadCanBePickedUp.Value}, " +
+                $"gibSurvivorPieces={GibSurvivorPieces.Value}, gibChunkPieces={GibChunkPieces.Value}, " +
+                $"bloodyFootprints={BloodyFootprintsEnabled.Value}, " +
+                $"footprintLifetimeSeconds={FootprintLifetimeSeconds.Value}, " +
+                $"footprintBudget={FootprintBudget.Value}, " +
+                $"footprintStepsFromWound={FootprintStepsFromWound.Value}, " +
+                $"footprintStepsFromPool={FootprintStepsFromPool.Value}, " +
+                $"creatureStreams={CreatureStreamsEnabled.Value}, " +
+                $"creatureStreamsPerCreature={CreatureStreamsPerCreature.Value}, " +
+                $"creatureStreamsMax={CreatureStreamsMax.Value}, " +
+                $"creatureStreamDecalStreams={CreatureStreamDecalStreams.Value}, " +
+                $"creatureStreamEmissionMultiplier={CreatureStreamEmissionMultiplier.Value}.");
+        }
+
+        private static void WarnIfTweaksLoaded(Scene scene, LoadSceneMode mode)
+        {
+            SceneManager.sceneLoaded -= WarnIfTweaksLoaded;
+            string line = BloodFXTweaksWarning.LineFor(Chainloader.PluginInfos.ContainsKey, _configFileName);
+            if (line != null)
+                Log?.LogWarning(line);
         }
 
         /// <summary>
-        /// One-way, best-effort migration of the settings this system had while it lived inside
-        /// Y4NGZCompany. The section name and every key are unchanged, so a player's dialled-in
-        /// values survive the split without being retyped.
-        ///
-        /// Runs only when this plugin's own file does not yet carry the section, so a value edited
-        /// here is never overwritten by the stale copy left behind in the old file. The old file is
-        /// read as text and never written: Y4NGZCompany still owns it and still binds its own keys.
-        /// Every failure is swallowed - a config that cannot be imported must not stop the plugin.
+        /// #1301: the network core patches apart from the blood patches, so a failure costs only the
+        /// StartOfRound.Start and Disconnect hooks (and, as host, live config edits reaching the
+        /// policy). The runtime driver's tick still latches the handlers, sends Hello and releases a
+        /// stale latch, so the player still announces BloodVFX.
         /// </summary>
-        private static void TryImportLegacyConfig(ConfigFile config)
+        private static void TryPatchNetwork(Harmony harmony)
         {
-            const string legacyConfigFileName = "com.y4ngz.company.cfg";
-            string sectionHeader = "[" + ConfigSection + "]";
-
             try
             {
-                string targetPath = config?.ConfigFilePath;
-                if (string.IsNullOrEmpty(targetPath))
-                    return;
-
-                if (File.Exists(targetPath) &&
-                    File.ReadAllText(targetPath).IndexOf(sectionHeader, StringComparison.Ordinal) >= 0)
-                {
-                    return;
-                }
-
-                string legacyPath = Path.Combine(Paths.ConfigPath, legacyConfigFileName);
-                if (!File.Exists(legacyPath))
-                    return;
-
-                var imported = new List<string>();
-                bool inSection = false;
-                foreach (string rawLine in File.ReadAllLines(legacyPath))
-                {
-                    string line = rawLine.Trim();
-                    if (line.StartsWith("[", StringComparison.Ordinal) &&
-                        line.EndsWith("]", StringComparison.Ordinal))
-                    {
-                        inSection = string.Equals(line, sectionHeader, StringComparison.Ordinal);
-                        continue;
-                    }
-
-                    if (!inSection || line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal))
-                        continue;
-
-                    int split = line.IndexOf('=');
-                    if (split <= 0)
-                        continue;
-
-                    string key = line.Substring(0, split).Trim();
-                    string value = line.Substring(split + 1).Trim();
-                    if (key.Length == 0)
-                        continue;
-
-                    imported.Add(key + " = " + value);
-                }
-
-                if (imported.Count == 0)
-                    return;
-
-                var text = new StringBuilder();
-                if (File.Exists(targetPath))
-                {
-                    text.Append(File.ReadAllText(targetPath));
-                    text.AppendLine();
-                }
-                else
-                {
-                    string directory = Path.GetDirectoryName(targetPath);
-                    if (!string.IsNullOrEmpty(directory))
-                        Directory.CreateDirectory(directory);
-                }
-
-                text.AppendLine(sectionHeader);
-                text.AppendLine();
-                for (int i = 0; i < imported.Count; i++)
-                    text.AppendLine(imported[i]);
-
-                File.WriteAllText(targetPath, text.ToString());
-                config.Reload();
-
-                Log?.LogInfo(
-                    $"[Y4NGZCompany.BloodFX] Imported {imported.Count} setting(s) from "
-                    + $"'{legacyConfigFileName}' into '{Path.GetFileName(targetPath)}': "
-                    + string.Join(", ", imported.ToArray()) + ".");
+                harmony.PatchAll(typeof(BloodFXNetPatches));
+                BloodFXNet.Initialize();
             }
             catch (Exception e)
             {
                 Log?.LogWarning(
-                    "[Y4NGZCompany.BloodFX] Legacy config import skipped ("
-                    + e.GetType().Name + ": " + e.Message + "); defaults are in force.");
+                    "[Y4NGZCompany.BloodFX] Network patches failed (" + e.GetType().Name + ": " + e.Message
+                    + "); BloodVFX still registers its messages and announces itself to the host from its runtime "
+                    + "driver, but as host it no longer follows BloodFX setting changes made in game.");
             }
         }
 
         private static void BindConfig(ConfigFile config)
         {
-            Enabled = config.Bind(ConfigSection, "Enabled", true,
-                "Master switch for the blood burst, splatter, and body-blood system.");
+            Enabled = config.Bind(BloodFXConfigSections.General, "Blood Effects Enabled", true,
+                "Shows blood from hits, wounds and deaths. Only affects you, but if the host turns it off nobody in the "
+                + "lobby gets gore deaths.");
 
-            WorldDecalCap = config.Bind(ConfigSection, "World Decal Cap", 48,
+            IntensityMultiplier = config.Bind(BloodFXConfigSections.General, "Blood Amount", 1f,
                 new ConfigDescription(
-                    "Most wall and floor blood decals alive at once. Decals last the whole round; "
-                    + "past this many the oldest is recycled. Set to 0 to place none.",
-                    new AcceptableValueRange<int>(0, 256)));
-
-            BodyDecalCap = config.Bind(ConfigSection, "Body Decal Cap Per Player", 4,
-                new ConfigDescription(
-                    "Most blood decals carried on one player's body. They survive healing and clear "
-                    + "on respawn or round end. Set to 0 to disable body blood.",
-                    new AcceptableValueRange<int>(0, 12)));
-
-            CreatureBodyDecalCap = config.Bind(ConfigSection, "Creature Body Decal Cap", 10,
-                new ConfigDescription(
-                    "Most blood decals carried on one creature body. Creature blood has its own "
-                    + "channel so it cannot evict player hit or finisher blood. Set to 0 to disable it.",
-                    new AcceptableValueRange<int>(0, 24)));
-
-            FinisherBodyDecalCap = config.Bind(ConfigSection, "Finisher Body Decal Cap", 6,
-                new ConfigDescription(
-                    "Most blood decals carried in one player's finisher channel. This is separate from "
-                    + "ordinary hit blood and clears with the other body channels on respawn or round end. "
-                    + "Set to 0 to disable finisher body blood.",
-                    new AcceptableValueRange<int>(0, 16)));
-
-            EnableBundyDamageBlood = config.Bind(ConfigSection, "Enable Bundy Damage Blood", true,
-                "Allow damage dealt to Bundy to place replicated blood decals on his body. "
-                + "Set off to keep the general Blood FX system while disabling Bundy damage blood.");
-
-            IntensityMultiplier = config.Bind(ConfigSection, "Intensity Multiplier", 1f,
-                new ConfigDescription(
-                    "Scales particle emission and the number of decals placed per hit. "
-                    + "Damage amount still picks the small/medium/heavy tier.",
+                    "How much blood each hit sprays and splashes; 1 is normal. Only affects you.",
                     new AcceptableValueRange<float>(0.1f, 3f)));
 
-            DecalFadeSeconds = config.Bind(ConfigSection, "Decal Fade Seconds", 1.2f,
+            BloodShine = config.Bind(BloodFXConfigSections.General, "Blood Shine", 0.1f,
                 new ConfigDescription(
-                    "How long a recycled blood decal takes to dissolve away. When a cap is reached the "
-                    + "oldest decal fades out over this many seconds instead of vanishing mid-view. A "
-                    + "fading decal has already left the cap queue, so this never costs you live blood. "
-                    + "Set to 0 to remove recycled decals instantly, as before.",
+                    "How glossy blood on floors, walls and bodies looks in light: 0 is matte and 1 is the shiny look of earlier versions. "
+                    + "Only affects you.",
+                    new AcceptableValueRange<float>(0f, 1f)));
+
+            SuppressVanillaBlood = config.Bind(BloodFXConfigSections.General, "Replace Vanilla Blood", true,
+                "Hides the game's own blood pools so only BloodVFX blood shows. Only affects you.");
+
+            GoreDeaths = config.Bind(BloodFXConfigSections.GoreDeaths, "Gore Deaths", BloodFXGoreDeaths.Standard,
+                new ConfigDescription(
+                    "Which deaths burst a body (nothing is left to carry back) or tear off a limb. Standard is the normal gore, "
+                    + "Explosions Only keeps only explosions and the Stranger's chainsaw finisher, Off turns it off, and Custom "
+                    + "follows every setting that says it needs Custom. Host decides.",
+                    new AcceptableValueList<string>(BloodFXGoreDeaths.Choices)));
+
+            GibDeathCauses = config.Bind(BloodFXConfigSections.GoreDeaths, BloodFXGoreDeaths.BurstCausesKey, BloodFXGoreDeaths.DefaultBurstCauses,
+                "Causes of death that burst the body, comma-separated; a killer listed in Gore By Killer follows its own setting "
+                + $"instead. Supported: {BloodFXGibCauses.SupportedNames}." + BloodFXGoreDeaths.CustomOnly);
+
+            GibRuleConfig = BloodFXGibRuleConfig.Bind(config);
+            GibImpactConfig = BloodFXGibImpactConfig.Bind(config);
+
+            GibPieceLifetimeSeconds = config.Bind(BloodFXConfigSections.GoreDeaths, "Body Piece Lifetime", 60f,
+                new ConfigDescription(
+                    "Seconds the pieces of a burst body stay before they disappear. Host decides.",
+                    new AcceptableValueRange<float>(10f, 300f)));
+
+            GibSurvivorPieces = config.Bind(BloodFXConfigSections.GoreDeaths, "Big Pieces Left", BloodFXGibCounts.DefaultMaxSurvivors,
+                new ConfigDescription(
+                    "Most large pieces (arms, legs, torso, pelvis) a burst body leaves; explosions leave all of them. Host decides.",
+                    new AcceptableValueRange<int>(0, BloodFXGibCounts.MaxSurvivorsCap)));
+
+            GibChunkPieces = config.Bind(BloodFXConfigSections.GoreDeaths, "Small Chunks Left", BloodFXGibCounts.DefaultMaxChunks,
+                new ConfigDescription(
+                    "Most small flesh chunks a burst body leaves; explosions leave more. Host decides.",
+                    new AcceptableValueRange<int>(0, BloodFXGibCounts.MaxChunksCap)));
+
+            // BepInEx keeps a value a cfg already stores, so say once that an older, lower count still decides.
+            if (GibSurvivorPieces.Value < BloodFXGibCounts.DefaultMaxSurvivors)
+            {
+                Log?.LogInfo(
+                    "[Y4NGZCompany.BloodFX] Body piece counts come from your config: Big Pieces Left="
+                    + $"{GibSurvivorPieces.Value}, Small Chunks Left={GibChunkPieces.Value}. The defaults are now "
+                    + $"{BloodFXGibCounts.DefaultMaxSurvivors} and {BloodFXGibCounts.DefaultMaxChunks}; your "
+                    + "config values win. Set them to the defaults for more body pieces.");
+            }
+
+            HeadCanBePickedUp = config.Bind(BloodFXConfigSections.GoreDeaths, "Severed Head Can Be Picked Up", true,
+                "On: a severed head can be scanned, picked up and carried to the ship, where it counts as a recovered body. "
+                + "Off: the head stays where it fell and the body counts as lost. Host decides.");
+
+            GibAudioVolume = config.Bind(BloodFXConfigSections.GoreDeaths, "Burst Sound Volume", BloodFXGibAudioPlan.DefaultVolume,
+                new ConfigDescription(
+                    "Volume of a body bursting and its pieces landing; 0 mutes it. Only affects you.",
+                    new AcceptableValueRange<float>(0f, BloodFXGibAudioPlan.MaxVolume)));
+
+            GibBloodPlume = config.Bind(BloodFXConfigSections.GoreDeaths, "Burst Blood Cloud", true,
+                "Shows a cloud of blood where a body bursts; turn it off if it costs frames. Only affects you.");
+
+            WorldDecalCap = config.Bind(BloodFXConfigSections.WallsAndFloors, "Max Wall And Floor Blood", 48,
+                new ConfigDescription(
+                    "Most blood splashes on walls and floors at once; past this the oldest fades, and 0 places none. "
+                    + "Only affects you.",
+                    new AcceptableValueRange<int>(0, 256)));
+
+            DecalFadeSeconds = config.Bind(BloodFXConfigSections.WallsAndFloors, "Old Blood Fade Time", 1.2f,
+                new ConfigDescription(
+                    "Seconds an old splash takes to fade when a limit is reached; 0 removes it at once. Only affects you.",
                     new AcceptableValueRange<float>(0f, 10f)));
 
-            MaxEventsPerSecond = config.Bind(ConfigSection, "Max Blood Events Per Second", 2f,
+            BodyDecalCap = config.Bind(BloodFXConfigSections.Bodies, "Max Blood On Each Player", 8,
                 new ConfigDescription(
-                    "Most blood events one player can produce per second. Damage-over-time sources "
-                    + "(turret bursts, mines, drowning, the chainsaw) otherwise fire up to eight times a "
-                    + "second each and churn the whole world decal cap in a couple of seconds. Hits past "
-                    + "the limit are skipped entirely — no burst, no splatter, no body blood. "
-                    + "Set to 0 for no limit (duplicate-event suppression still applies).",
+                    "Most blood wounds shown on one player's body; the oldest fades when a new one comes, and 0 turns body "
+                    + "blood off. Only affects you.",
+                    new AcceptableValueRange<int>(0, 16)));
+
+            CreatureBodyDecalCap = config.Bind(BloodFXConfigSections.Bodies, "Max Blood On Each Creature", 10,
+                new ConfigDescription(
+                    "Most blood marks shown on one creature's body; 0 turns them off. Only affects you.",
+                    new AcceptableValueRange<int>(0, 24)));
+
+            EnableBundyDamageBlood = config.Bind(BloodFXConfigSections.Bodies, "Blood On Bundy", true,
+                "Shows blood on Bundy when he takes damage. Only affects you.");
+
+            BloodyFootprintsEnabled = config.Bind(BloodFXConfigSections.Footprints, "Bloody Footprints Enabled", true,
+                "Leaves a short trail of bloody boot prints after a wound or after stepping in a fresh blood pool. Only "
+                + "affects you, but other players' prints show only when the host has it on.");
+
+            FootprintLifetimeSeconds = config.Bind(BloodFXConfigSections.Footprints, "Footprint Fade Time", 45f,
+                new ConfigDescription(
+                    "Seconds a bloody footprint stays before it fades. Only affects you.",
+                    new AcceptableValueRange<float>(5f, 300f)));
+
+            FootprintBudget = config.Bind(BloodFXConfigSections.Footprints, "Max Footprints", 64,
+                new ConfigDescription(
+                    "Most bloody footprints shown at once, all players together; 0 shows none. Only affects you.",
+                    new AcceptableValueRange<int>(0, 256)));
+
+            FootprintStepsFromWound = config.Bind(BloodFXConfigSections.Footprints, "Steps After A Wound", 8,
+                new ConfigDescription(
+                    "Bloody steps your character leaves after a bleeding wound; 0 for none. Only affects your own trail.",
+                    new AcceptableValueRange<int>(0, 32)));
+
+            FootprintStepsFromPool = config.Bind(BloodFXConfigSections.Footprints, "Steps After A Blood Pool", 14,
+                new ConfigDescription(
+                    "Bloody steps your character leaves after walking through a blood pool; 0 for none. Only affects your "
+                    + "own trail.",
+                    new AcceptableValueRange<int>(0, 32)));
+
+            CreatureStreamsEnabled = config.Bind(BloodFXConfigSections.CreatureBlood, "Creature Streams Enabled", true,
+                "Lets creature mods open steady, pulsing blood streams, for example a creature feeding through pipes. Only "
+                + "affects you.");
+
+            CreatureStreamsPerCreature = config.Bind(BloodFXConfigSections.CreatureBlood, "Max Streams Per Creature", 6,
+                new ConfigDescription(
+                    "Most blood streams one creature can have open at once. Only affects you.",
+                    new AcceptableValueRange<int>(BloodFXCreatureStreamSettings.MinPerCreature, BloodFXCreatureStreamSettings.MaxPerCreature)));
+
+            CreatureStreamsMax = config.Bind(BloodFXConfigSections.CreatureBlood, "Max Streams Total", 12,
+                new ConfigDescription(
+                    "Most creature blood streams open at once; at the limit a nearer stream replaces the farthest. Only "
+                    + "affects you.",
+                    new AcceptableValueRange<int>(BloodFXCreatureStreamSettings.MinMax, BloodFXCreatureStreamSettings.MaxMax)));
+
+            CreatureStreamDecalStreams = config.Bind(BloodFXConfigSections.CreatureBlood, "Streams That Splash Walls", 6,
+                new ConfigDescription(
+                    "How many of the streams nearest you splash blood on walls and floors; 0 for none. Only affects you.",
+                    new AcceptableValueRange<int>(BloodFXCreatureStreamSettings.MinDecalStreams, BloodFXCreatureStreamSettings.MaxDecalStreams)));
+
+            CreatureStreamEmissionMultiplier = config.Bind(BloodFXConfigSections.CreatureBlood, "Stream Thickness", 4f,
+                new ConfigDescription(
+                    "How thick creature blood streams flow; 1 is the thinnest. Only affects you.",
+                    new AcceptableValueRange<float>(BloodFXCreatureStreamSettings.MinEmissionMultiplier, BloodFXCreatureStreamSettings.MaxEmissionMultiplier)));
+
+            MaxEventsPerSecond = config.Bind(BloodFXConfigSections.Performance, "Max Blood Bursts Per Second", 2f,
+                new ConfigDescription(
+                    "Most blood bursts one player can make per second; extra hits still leave a body wound, and 0 means no "
+                    + "limit. Only affects you.",
                     new AcceptableValueRange<float>(0f, 20f)));
 
-            MaxViewerDistance = config.Bind(ConfigSection, "Max Viewer Distance", 100f,
+            MaxViewerDistance = config.Bind(BloodFXConfigSections.Performance, "Hide Blood Farther Than", 100f,
                 new ConfigDescription(
-                    "Metres from your camera past which a hit places no burst, spray, or wall/floor "
-                    + "splatter. Damage runs on every client, so without this a hit across the map spends "
-                    + "world decal slots on blood nobody will ever see — evicting the blood in the room "
-                    + "you are standing in. Body blood and death puddles ignore this, because both persist "
-                    + "and can be walked up to later. Set to 0 to place blood at any distance.",
+                    "Hits farther than this many metres from you make no spray or splash; body blood and death pools still "
+                    + "show, and 0 means any distance. Only affects you.",
                     new AcceptableValueRange<float>(0f, 500f)));
 
-            SuppressVanillaBlood = config.Bind(ConfigSection, "Suppress Vanilla Blood Pools", true,
-                "Stop the game's own pooled blood splats from spawning so only this system's blood shows. "
-                + "Snow footprints are unaffected.");
+            EnableDecalsOnRoomMaterials = config.Bind(BloodFXConfigSections.Advanced, "Show Blood On Facility Walls", true,
+                "Lets blood show on facility walls and tiles that would otherwise hide it. Only affects you.");
 
-            DebugLogging = config.Bind(ConfigSection, "Debug Logging", false,
-                "Write one diagnostic line per blood event (hit, environment splatter, body decal, death) "
-                + "plus a one-time material audit of each player's suit. Hits are rare, so the volume is low; "
-                + "turn it off once the system is dialled in.");
-
-            EnableDecalsOnRoomMaterials = config.Bind(ConfigSection, "Enable Decals On Room Materials", true,
-                "Interior wall and tile materials ship with HDRP's 'Receive Decals' turned off, so blood "
-                + "sprayed onto a wall was placed but never drawn (floors receive, walls did not). When on, "
-                + "the first blood decal to land on a surface flips that material to decal-receiving. "
-                + "Visual-only, applies to static room geometry, and each material is processed once.");
-
-            IsolateBodyDecalsOnDecalLayer = config.Bind(ConfigSection, "Isolate Body Decals On Decal Layer", false,
-                "ESCAPE HATCH, off by default. Puts body blood on HDRP DecalLayer7 and grants that layer only "
-                + "to the wounded player's renderers, so the projector physically cannot paint anything else. "
-                + "Verified broken in the shipped build: the HDRP asset reports supportDecalLayers=true but no "
-                + "shader in the game data carries the DECAL_LAYERS variant, so layered decals draw nothing at "
-                + "all. Held items are kept clean by the item material shield instead. Only turn this on if a "
-                + "future game or mod update ships the missing shader variants.");
+            DebugLogging = config.Bind(BloodFXConfigSections.Advanced, "Debug Logging", false,
+                "Writes one log line per blood event, for bug reports. Only affects you.");
         }
     }
 }

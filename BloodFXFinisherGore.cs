@@ -128,7 +128,7 @@ namespace Y4NGZCompany.Experience.BloodFX
             driver._targets = targets;
             driver._scale = Mathf.Max(0.05f, scale);
             driver._origin = origin;
-            driver._direction = Normalize(direction);
+            driver._direction = BloodFXChuteRig.Normalize(direction);
             driver._expireAt = Time.time + MaxDurationSeconds;
             driver._nextPulseAt = Time.time + PulseIntervalSeconds;
             driver._nextDecalAt = Time.time + DecalIntervalSeconds;
@@ -206,9 +206,9 @@ namespace Y4NGZCompany.Experience.BloodFX
                     return;
                 }
 
-                if (IsFinite(origin))
+                if (BloodFXChuteRig.IsFinite(origin))
                     _origin = origin;
-                if (direction.sqrMagnitude > 0.0001f && IsFinite(direction))
+                if (direction.sqrMagnitude > 0.0001f && BloodFXChuteRig.IsFinite(direction))
                     _direction = direction.normalized;
             }
 
@@ -245,51 +245,7 @@ namespace Y4NGZCompany.Experience.BloodFX
 
         private bool TryStartDedicatedChute()
         {
-            GameObject[] prefabs = BloodFXAssets.ChutePrefabs;
-            if (prefabs == null || prefabs.Length == 0)
-                return false;
-
-            int spawned = 0;
-            for (int prefabIndex = 0; prefabIndex < prefabs.Length; prefabIndex++)
-            {
-                GameObject prefab = prefabs[prefabIndex];
-                if (prefab == null)
-                    continue;
-
-                GameObject instance = Object.Instantiate(prefab, transform, false);
-                instance.name = prefab.name + "_FinisherChute";
-                instance.SetActive(false);
-
-                Transform instanceTransform = instance.transform;
-                instanceTransform.localPosition = Vector3.zero;
-                instanceTransform.localRotation = Quaternion.identity;
-                instanceTransform.localScale = prefab.transform.localScale;
-
-                ParticleSystem[] systems = instance.GetComponentsInChildren<ParticleSystem>(true);
-                if (systems.Length == 0)
-                {
-                    Object.Destroy(instance);
-                    continue;
-                }
-
-                for (int systemIndex = 0; systemIndex < systems.Length; systemIndex++)
-                {
-                    ParticleSystem system = systems[systemIndex];
-                    ParticleSystem.MainModule main = system.main;
-                    main.loop = true;
-                    main.stopAction = ParticleSystemStopAction.None;
-                    main.playOnAwake = true;
-
-                    ParticleSystem.CollisionModule collision = system.collision;
-                    collision.enabled = false;
-                    system.Clear(withChildren: false);
-                }
-
-                instance.SetActive(true);
-                systems[0].Play(withChildren: true);
-                spawned++;
-            }
-
+            int spawned = BloodFXChuteRig.Spawn(transform, "_FinisherChute", null);
             if (spawned > 0)
                 BloodFXBootstrap.Trace($"finisher dedicated chute START prefabs={spawned} key={_key}.");
             return spawned > 0;
@@ -297,12 +253,7 @@ namespace Y4NGZCompany.Experience.BloodFX
 
         private void UpdateDedicatedChutePose()
         {
-            Vector3 forward = Normalize(_direction);
-            Vector3 up = Mathf.Abs(Vector3.Dot(forward, Vector3.up)) > 0.95f
-                ? Vector3.forward
-                : Vector3.up;
-            transform.SetPositionAndRotation(_origin, Quaternion.LookRotation(forward, up));
-            transform.localScale = Vector3.one * _scale;
+            BloodFXChuteRig.ApplyPose(transform, _origin, _direction, _scale);
         }
 
         private void Teardown(string reason)
@@ -313,18 +264,6 @@ namespace Y4NGZCompany.Experience.BloodFX
             _ending = true;
             BloodFXBootstrap.Trace($"finisher gore END key={_key} label='{_label}' pulses={_pulses} reason={reason}.");
             Object.Destroy(gameObject);
-        }
-
-        private static Vector3 Normalize(Vector3 value)
-        {
-            return value.sqrMagnitude > 0.0001f && IsFinite(value) ? value.normalized : Vector3.forward;
-        }
-
-        private static bool IsFinite(Vector3 value)
-        {
-            return !float.IsNaN(value.x) && !float.IsInfinity(value.x)
-                   && !float.IsNaN(value.y) && !float.IsInfinity(value.y)
-                   && !float.IsNaN(value.z) && !float.IsInfinity(value.z);
         }
     }
 }

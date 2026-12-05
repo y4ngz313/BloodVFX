@@ -8,23 +8,26 @@ namespace Y4NGZBloodFX
     /// <summary>
     /// Blood and gore visual effects.
     ///
-    /// The system owns its own Harmony instance and its own config file. It has no netcode of its
-    /// own: every blood event is a client-local presentation of something the game (or another
-    /// plugin) has already replicated, so there is nothing here to patch for netcode or to
-    /// serialize. Consumers treat this plugin as a soft dependency and degrade without it.
+    /// The system owns its own Harmony instance and its own config file. Blood events are
+    /// client-local presentations of something the game (or another plugin) has already replicated.
+    /// Its own netcode (#1301, BloodFXNet) is Unity Netcode named messages only
+    /// (<c>Y4NGZ.BloodFX.*.v1</c>): the capability handshake and host policy, gib claims, outcomes
+    /// and join snapshots, and the footprint relay and join snapshot. No RPCs and no
+    /// NetworkBehaviour, so there is nothing to netcode-patch.
+    /// Consumers treat this plugin as a soft dependency and degrade without it.
     ///
     /// #393: Awake-only by design — this class has no Update/LateUpdate and no OnDestroy, so it
     /// keeps nothing alive on BepInEx's shared manager object and is immune to that object being
-    /// destroyed by another mod's cleanup. If per-frame work or teardown is ever added here, add
-    /// a self-owned HideAndDontSave + DontDestroyOnLoad host object first (see
-    /// <c>LethalCCTV_Host</c> / <c>Y4NGZCompany_Host</c>).
+    /// destroyed by another mod's cleanup. Per-frame work runs on the self-owned HideAndDontSave +
+    /// DontDestroyOnLoad <c>Y4NGZCompany_BloodFXRuntime</c> object (BloodFXRuntimeDriver, #1301),
+    /// never here.
     /// </summary>
     [BepInPlugin(PluginGuid, PluginName, PluginVersion)]
     public sealed class BloodFXPlugin : BaseUnityPlugin
     {
         public const string PluginGuid = "com.y4ngz.bloodfx";
         public const string PluginName = "BloodVFX";
-        public const string PluginVersion = "1.0.0";
+        public const string PluginVersion = "1.1.9";
 
         public static BloodFXPlugin Instance { get; private set; }
 

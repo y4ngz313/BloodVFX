@@ -12,7 +12,9 @@ namespace Y4NGZCompany.Experience.BloodFX
     /// Three things are deliberately done differently from the pack script:
     ///
     /// 1. It cloned the projector material and destroyed the GameObject but never the clone,
-    ///    leaking one material per decal for the whole round. Both are destroyed here.
+    ///    leaking one material per decal for the whole round. Here the clone is destroyed and the
+    ///    decal goes to <see cref="BloodFXDecalBank.Return"/>, which puts the prefab's material back
+    ///    (#1301 G4).
     /// 2. It ran an Update() per decal. One driver walks every fade instead.
     /// 3. It left <c>_DissolveSoftness</c> alone, which on most shipped materials is 0.01 —
     ///    that erodes as a hard-edged wipe rather than a fade. It is raised per fade.
@@ -40,11 +42,24 @@ namespace Y4NGZCompany.Experience.BloodFX
         internal static int Count => Fading.Count;
 
         /// <summary>
-        /// Take ownership of an evicted decal and dissolve it away. Falls back to an immediate
-        /// destroy when the fade is disabled or the prefab has nothing dissolvable on it, so a
-        /// decal can never be orphaned into living forever.
+        /// Take ownership of an evicted decal and dissolve it away. Falls back to letting it go at
+        /// once when the fade is disabled or the prefab has nothing dissolvable on it, so a decal
+        /// can never be orphaned into living forever.
         /// </summary>
         internal static void Begin(GameObject decal)
+        {
+            long fadeStart = BloodFXGibFrameCost.Begin();
+            try
+            {
+                BeginCore(decal);
+            }
+            finally
+            {
+                BloodFXGibFrameCost.End(BloodFXGibFrameCost.Stage.Fade, fadeStart);
+            }
+        }
+
+        private static void BeginCore(GameObject decal)
         {
             if (decal == null)
                 return;
@@ -52,14 +67,14 @@ namespace Y4NGZCompany.Experience.BloodFX
             float duration = BloodFXBootstrap.DecalFadeSeconds?.Value ?? 1.2f;
             if (duration <= 0f)
             {
-                Object.Destroy(decal);
+                BloodFXDecalBank.Return(decal);
                 return;
             }
 
             Material[] materials = CloneDissolvableMaterials(decal);
             if (materials == null)
             {
-                Object.Destroy(decal);
+                BloodFXDecalBank.Return(decal);
                 return;
             }
 
@@ -73,7 +88,7 @@ namespace Y4NGZCompany.Experience.BloodFX
                         Object.Destroy(materials[i]);
                 }
 
-                Object.Destroy(decal);
+                BloodFXDecalBank.Return(decal);
                 return;
             }
 
@@ -112,7 +127,7 @@ namespace Y4NGZCompany.Experience.BloodFX
 
                 if (progress >= 1f)
                 {
-                    Object.Destroy(entry.Decal);
+                    BloodFXDecalBank.Return(entry.Decal);
                     ReleaseMaterials(entry);
                     Fading.RemoveAt(i);
                 }
@@ -126,7 +141,7 @@ namespace Y4NGZCompany.Experience.BloodFX
             {
                 FadingDecal entry = Fading[i];
                 if (entry.Decal != null)
-                    Object.Destroy(entry.Decal);
+                    BloodFXDecalBank.Return(entry.Decal);
 
                 ReleaseMaterials(entry);
             }

@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using BepInEx;
 using UnityEngine;
+using UnityEngine.VFX;
 
 namespace Y4NGZCompany.Experience.BloodFX
 {
@@ -17,8 +19,11 @@ namespace Y4NGZCompany.Experience.BloodFX
         internal const string BundleFileName = "y4ngz-bloodfx.bundle";
         internal const string ManifestFileName = "y4ngz-bloodfx.manifest.json";
 
-        internal const int BurstPoolSize = 4;
+        // Eight: one gib burst plays its own heavy burst plus up to three cloud bursts, on top of
+        // the death's burst, without recycling an instance it is still showing (#1301 phase 2).
+        internal const int BurstPoolSize = 8;
         internal const int SprayPoolSize = 4;
+        internal const int MistPoolSize = 2;
 
         private const string PoolRootName = "Y4NGZCompany_BloodFXPool";
         private const string DecalRootName = "Y4NGZCompany_BloodFXDecals";
@@ -36,12 +41,36 @@ namespace Y4NGZCompany.Experience.BloodFX
         private static GameObject[] _puddlePrefabs = Array.Empty<GameObject>();
         private static GameObject[] _vfxSpikePrefabs = Array.Empty<GameObject>();
 
+        // #1301 gib and footprint categories. Every prefab here already passed its contract check.
+        private static GameObject[] _gibHeadPrefabs = Array.Empty<GameObject>();
+        private static GameObject[] _gibArmLeftPrefabs = Array.Empty<GameObject>();
+        private static GameObject[] _gibArmRightPrefabs = Array.Empty<GameObject>();
+        private static GameObject[] _gibLegLeftPrefabs = Array.Empty<GameObject>();
+        private static GameObject[] _gibLegRightPrefabs = Array.Empty<GameObject>();
+        private static GameObject[] _gibChunkPrefabs = Array.Empty<GameObject>();
+        private static GameObject[] _footprintLeftPrefabs = Array.Empty<GameObject>();
+        private static GameObject[] _footprintRightPrefabs = Array.Empty<GameObject>();
+
+        // #1301 phase 2, optional categories: empty when the manifest does not list them.
+        private static GameObject[] _gibTorsoPrefabs = Array.Empty<GameObject>();
+        private static GameObject[] _gibPelvisPrefabs = Array.Empty<GameObject>();
+        private static GameObject[] _mistPrefabs = Array.Empty<GameObject>();
+        private static GameObject[] _plumePrefabs = Array.Empty<GameObject>();
+        private static GameObject[] _gushPrefabs = Array.Empty<GameObject>();
+        private static GameObject[] _gushSlashPrefabs = Array.Empty<GameObject>();
+        private static GameObject[] _gushDripPrefabs = Array.Empty<GameObject>();
+        private static GameObject[] _gushSplashPrefabs = Array.Empty<GameObject>();
+        private static AudioClip[] _gibBurstClips = Array.Empty<AudioClip>();
+        private static AudioClip[] _gibLandClips = Array.Empty<AudioClip>();
+
         private static Transform _poolRoot;
         private static Transform _decalRoot;
         private static PooledParticle[] _burstPool = Array.Empty<PooledParticle>();
         private static PooledParticle[] _sprayPool = Array.Empty<PooledParticle>();
+        private static PooledParticle[] _mistPool = Array.Empty<PooledParticle>();
         private static int _burstCursor;
         private static int _sprayCursor;
+        private static int _mistCursor;
 
         public static bool IsAvailable
         {
@@ -51,6 +80,12 @@ namespace Y4NGZCompany.Experience.BloodFX
                 return _bundle != null && _wallPrefabs.Length + _spotsPrefabs.Length > 0;
             }
         }
+
+        /// <summary>
+        /// The bundle load has run (it may have failed), so <see cref="IsAvailable"/> no longer opens
+        /// it. Never loads. Lets the creature prewarm (#1439 W10-1) tell whether its request opened it.
+        /// </summary>
+        internal static bool IsLoaded => _loaded;
 
         /// <summary>
         /// Every prefab in the manifest's chute category. The sustained driver instantiates the
@@ -72,6 +107,73 @@ namespace Y4NGZCompany.Experience.BloodFX
         internal static GameObject PuddlePrefab => Pick(_puddlePrefabs);
 
         public static bool HasBodyPrefabs => _bodyPrefabs.Length > 0;
+
+        /// <summary>
+        /// A complete gib kit loaded and valid: head, both arms, both legs, and at least one chunk
+        /// (#1301). Loads the bundle on first use. Announced to the host as the Gib capability.
+        /// </summary>
+        internal static bool HasGibAssets
+        {
+            get
+            {
+                EnsureLoaded();
+                return BloodFXGibPrefabContract.IsCompleteKit(
+                    _gibHeadPrefabs.Length,
+                    _gibArmLeftPrefabs.Length,
+                    _gibArmRightPrefabs.Length,
+                    _gibLegLeftPrefabs.Length,
+                    _gibLegRightPrefabs.Length,
+                    _gibChunkPrefabs.Length);
+            }
+        }
+
+        /// <summary>
+        /// Left and right footprint decals loaded and valid (#1301). Loads the bundle on first use.
+        /// Announced to the host as the Footprint capability.
+        /// </summary>
+        internal static bool HasFootprintAssets
+        {
+            get
+            {
+                EnsureLoaded();
+                return _footprintLeftPrefabs.Length > 0 && _footprintRightPrefabs.Length > 0;
+            }
+        }
+
+        // Category accessors (#1301). Each loads the bundle first. The arrays are the loader's
+        // own: read them, never write them.
+        internal static GameObject[] GibHeadPrefabs { get { EnsureLoaded(); return _gibHeadPrefabs; } }
+        internal static GameObject[] GibArmLeftPrefabs { get { EnsureLoaded(); return _gibArmLeftPrefabs; } }
+        internal static GameObject[] GibArmRightPrefabs { get { EnsureLoaded(); return _gibArmRightPrefabs; } }
+        internal static GameObject[] GibLegLeftPrefabs { get { EnsureLoaded(); return _gibLegLeftPrefabs; } }
+        internal static GameObject[] GibLegRightPrefabs { get { EnsureLoaded(); return _gibLegRightPrefabs; } }
+        internal static GameObject[] GibChunkPrefabs { get { EnsureLoaded(); return _gibChunkPrefabs; } }
+        internal static GameObject[] FootprintLeftPrefabs { get { EnsureLoaded(); return _footprintLeftPrefabs; } }
+        internal static GameObject[] FootprintRightPrefabs { get { EnsureLoaded(); return _footprintRightPrefabs; } }
+        internal static GameObject[] GibTorsoPrefabs { get { EnsureLoaded(); return _gibTorsoPrefabs; } }
+        internal static GameObject[] GibPelvisPrefabs { get { EnsureLoaded(); return _gibPelvisPrefabs; } }
+        internal static AudioClip[] GibBurstClips { get { EnsureLoaded(); return _gibBurstClips; } }
+        internal static AudioClip[] GibLandClips { get { EnsureLoaded(); return _gibLandClips; } }
+        internal static GameObject[] PlumePrefabs { get { EnsureLoaded(); return _plumePrefabs; } }
+        internal static GameObject[] GushPrefabs { get { EnsureLoaded(); return _gushPrefabs; } }
+        internal static GameObject[] GushSlashPrefabs { get { EnsureLoaded(); return _gushSlashPrefabs; } }
+        internal static GameObject[] GushDripPrefabs { get { EnsureLoaded(); return _gushDripPrefabs; } }
+        internal static GameObject[] GushSplashPrefabs { get { EnsureLoaded(); return _gushSplashPrefabs; } }
+
+        // #1301 G4: the decal pools the Director picks from, for BloodFXDecalBank's per-prefab targets.
+        internal static GameObject[] SpotsPrefabs { get { EnsureLoaded(); return _spotsPrefabs; } }
+        internal static GameObject[] WallPrefabs { get { EnsureLoaded(); return _wallPrefabs; } }
+        internal static GameObject[] PuddlePrefabs { get { EnsureLoaded(); return _puddlePrefabs; } }
+
+        /// <summary>The bundle has a valid mist prefab, so <see cref="TakeMist"/> returns an instance.</summary>
+        internal static bool HasMist
+        {
+            get
+            {
+                EnsureLoaded();
+                return _mistPool.Length > 0;
+            }
+        }
 
         /// <summary>Container every world/body decal is parented under. Recreated if the scene unloaded it.</summary>
         internal static Transform DecalRoot
@@ -109,6 +211,18 @@ namespace Y4NGZCompany.Experience.BloodFX
 
             PooledParticle taken = _sprayPool[_sprayCursor];
             _sprayCursor = (_sprayCursor + 1) % _sprayPool.Length;
+            return taken;
+        }
+
+        /// <summary>Round-robin mist instance (#1301 phase 2). Null when the bundle has no mist.</summary>
+        internal static PooledParticle TakeMist()
+        {
+            EnsureLoaded();
+            if (_mistPool.Length == 0)
+                return null;
+
+            PooledParticle taken = _mistPool[_mistCursor];
+            _mistCursor = (_mistCursor + 1) % _mistPool.Length;
             return taken;
         }
 
@@ -165,12 +279,56 @@ namespace Y4NGZCompany.Experience.BloodFX
             _spotsPrefabs = LoadCategory(categories.spots, "spots");
             _bodyPrefabs = LoadCategory(categories.body, "body");
             _puddlePrefabs = LoadCategory(categories.puddle, "puddle");
+            BloodFXBloodShine.Capture(_wallPrefabs, _spotsPrefabs, _puddlePrefabs, _bodyPrefabs);
             _vfxSpikePrefabs = LoadCategory(categories.vfx_spike, "vfx_spike");
+            _gibHeadPrefabs = LoadGibCategory(categories.gib_head, "gib_head");
+            _gibArmLeftPrefabs = LoadGibCategory(categories.gib_arm_l, "gib_arm_l");
+            _gibArmRightPrefabs = LoadGibCategory(categories.gib_arm_r, "gib_arm_r");
+            _gibLegLeftPrefabs = LoadGibCategory(categories.gib_leg_l, "gib_leg_l");
+            _gibLegRightPrefabs = LoadGibCategory(categories.gib_leg_r, "gib_leg_r");
+            _gibChunkPrefabs = LoadGibCategory(categories.gib_chunk, "gib_chunk");
+            _footprintLeftPrefabs = LoadFootprintCategory(categories.footprint_l, "footprint_l");
+            _footprintRightPrefabs = LoadFootprintCategory(categories.footprint_r, "footprint_r");
+
+            // #1301 phase 2: optional categories. An absent one logs one Info line and loads
+            // nothing; a listed one loads and warns like every other category.
+            BloodFXManifestPlan plan = BloodFXManifestPlan.Describe(categories);
+            for (int i = 0; i < plan.InfoLines.Count; i++)
+                BloodFXBootstrap.Log?.LogInfo("[Y4NGZCompany.BloodFX] " + plan.InfoLines[i]);
+
+            _gibTorsoPrefabs = plan.IsListed(BloodFXOptionalCategories.GibTorso)
+                ? LoadGibCategory(categories.gib_torso, "gib_torso")
+                : Array.Empty<GameObject>();
+            _gibPelvisPrefabs = plan.IsListed(BloodFXOptionalCategories.GibPelvis)
+                ? LoadGibCategory(categories.gib_pelvis, "gib_pelvis")
+                : Array.Empty<GameObject>();
+            _mistPrefabs = plan.IsListed(BloodFXOptionalCategories.Mist)
+                ? KeepValid(LoadCategory(categories.mist, "mist"), "mist", DescribeMistViolation)
+                : Array.Empty<GameObject>();
+            _gibBurstClips = plan.IsListed(BloodFXOptionalCategories.SfxGibBurst)
+                ? LoadNamed<AudioClip>(categories.sfx_gib_burst, "sfx_gib_burst")
+                : Array.Empty<AudioClip>();
+            _gibLandClips = plan.IsListed(BloodFXOptionalCategories.SfxGibLand)
+                ? LoadNamed<AudioClip>(categories.sfx_gib_land, "sfx_gib_land")
+                : Array.Empty<AudioClip>();
+            _plumePrefabs = plan.IsListed(BloodFXOptionalCategories.Plume)
+                ? KeepValid(LoadCategory(categories.plume, "plume"), "plume", DescribeGraphViolation)
+                : Array.Empty<GameObject>();
+            _gushPrefabs = LoadWoundGraphs(plan, BloodFXOptionalCategories.Gush, categories.gush, "gush");
+            _gushSlashPrefabs = LoadWoundGraphs(plan, BloodFXOptionalCategories.GushSlash, categories.gush_slash, "gush_slash");
+            _gushDripPrefabs = LoadWoundGraphs(plan, BloodFXOptionalCategories.GushDrip, categories.gush_drip, "gush_drip");
+            _gushSplashPrefabs = LoadWoundGraphs(plan, BloodFXOptionalCategories.GushSplash, categories.gush_splash, "gush_splash");
 
             BuildPools();
 
-            // Decides which anti-bleed path the director can use; logged unconditionally.
-            BloodFXDecalSurfaces.Probe();
+            bool gibKit = BloodFXGibPrefabContract.IsCompleteKit(
+                _gibHeadPrefabs.Length,
+                _gibArmLeftPrefabs.Length,
+                _gibArmRightPrefabs.Length,
+                _gibLegLeftPrefabs.Length,
+                _gibLegRightPrefabs.Length,
+                _gibChunkPrefabs.Length);
+            bool footprintPair = _footprintLeftPrefabs.Length > 0 && _footprintRightPrefabs.Length > 0;
 
             BloodFXBootstrap.Log?.LogInfo(
                 "[Y4NGZCompany.BloodFX] Assets ready: " +
@@ -178,7 +336,32 @@ namespace Y4NGZCompany.Experience.BloodFX
                 $"spray={_sprayPrefabs.Length}, wound={_woundPrefabs.Length}, " +
                 $"wall={_wallPrefabs.Length}, spots={_spotsPrefabs.Length}, " +
                 $"body={_bodyPrefabs.Length}, puddle={_puddlePrefabs.Length}, " +
-                $"vfxSpike={_vfxSpikePrefabs.Length}.");
+                $"vfxSpike={_vfxSpikePrefabs.Length}, " +
+                $"gibHead={_gibHeadPrefabs.Length}, gibArmL={_gibArmLeftPrefabs.Length}, " +
+                $"gibArmR={_gibArmRightPrefabs.Length}, gibLegL={_gibLegLeftPrefabs.Length}, " +
+                $"gibLegR={_gibLegRightPrefabs.Length}, gibChunk={_gibChunkPrefabs.Length}, " +
+                $"footprintL={_footprintLeftPrefabs.Length}, footprintR={_footprintRightPrefabs.Length}, " +
+                $"gibTorso={_gibTorsoPrefabs.Length}, gibPelvis={_gibPelvisPrefabs.Length}, " +
+                $"mist={_mistPrefabs.Length}, sfxGibBurst={_gibBurstClips.Length}, sfxGibLand={_gibLandClips.Length}, " +
+                $"plume={_plumePrefabs.Length}, gush={_gushPrefabs.Length}, gushSlash={_gushSlashPrefabs.Length}, " +
+                $"gushDrip={_gushDripPrefabs.Length}, gushSplash={_gushSplashPrefabs.Length}, " +
+                $"gibAssets={gibKit}, footprintAssets={footprintPair}.");
+
+            // Compatibility guard, not a fallback: without the assets the feature does not run.
+            if (!gibKit)
+            {
+                BloodFXBootstrap.Log?.LogInfo(
+                    "[Y4NGZCompany.BloodFX] Gib deaths unavailable: the bundle has no complete gib kit "
+                    + "(head, both arms, both legs and at least one chunk). Bodies stay intact, and this "
+                    + "player does not announce gib support, so a lobby with it keeps gib deaths off.");
+            }
+
+            if (!footprintPair)
+            {
+                BloodFXBootstrap.Log?.LogInfo(
+                    "[Y4NGZCompany.BloodFX] Bloody footprints unavailable: the bundle has no left and right "
+                    + "footprint decals.");
+            }
 
             if (categories.vfx_spike != null && categories.vfx_spike.Length > 0)
             {
@@ -190,15 +373,27 @@ namespace Y4NGZCompany.Experience.BloodFX
 
         private static void BuildPools()
         {
-            if (_burstPrefabs.Length == 0 && _sprayPrefabs.Length == 0)
+            if (_burstPrefabs.Length == 0 && _sprayPrefabs.Length == 0 && _mistPrefabs.Length == 0)
                 return;
 
+            // Built while the root is inactive, so no instance wakes: every authored prefab is
+            // playOnAwake, which would otherwise start a play at the pool's location. The root is
+            // reactivated even if a build throws, so the pools already built still show.
             var rootObject = new GameObject(PoolRootName);
+            rootObject.SetActive(false);
             UnityEngine.Object.DontDestroyOnLoad(rootObject);
             _poolRoot = rootObject.transform;
 
-            _burstPool = BuildPool(_burstPrefabs, BurstPoolSize);
-            _sprayPool = BuildPool(_sprayPrefabs, SprayPoolSize);
+            try
+            {
+                _burstPool = BuildPool(_burstPrefabs, BurstPoolSize);
+                _sprayPool = BuildPool(_sprayPrefabs, SprayPoolSize);
+                _mistPool = BuildPool(_mistPrefabs, MistPoolSize);
+            }
+            finally
+            {
+                rootObject.SetActive(true);
+            }
         }
 
         private static PooledParticle[] BuildPool(GameObject[] prefabs, int count)
@@ -221,14 +416,23 @@ namespace Y4NGZCompany.Experience.BloodFX
 
         private static GameObject[] LoadCategory(string[] names, string categoryKey)
         {
-            if (names == null || names.Length == 0)
-                return Array.Empty<GameObject>();
+            return LoadNamed<GameObject>(names, categoryKey);
+        }
 
-            var loaded = new GameObject[names.Length];
+        /// <summary>
+        /// Every asset of type <typeparamref name="T"/> a category names, in manifest order. A name
+        /// the bundle lacks logs one warning and is skipped.
+        /// </summary>
+        private static T[] LoadNamed<T>(string[] names, string categoryKey) where T : UnityEngine.Object
+        {
+            if (names == null || names.Length == 0)
+                return Array.Empty<T>();
+
+            var loaded = new T[names.Length];
             int found = 0;
             for (int i = 0; i < names.Length; i++)
             {
-                GameObject asset = LoadAssetByName<GameObject>(_bundle, names[i]);
+                T asset = LoadAssetByName<T>(_bundle, names[i]);
                 if (asset == null)
                 {
                     BloodFXBootstrap.Log?.LogWarning(
@@ -242,9 +446,129 @@ namespace Y4NGZCompany.Experience.BloodFX
             if (found == loaded.Length)
                 return loaded;
 
-            var trimmed = new GameObject[found];
+            var trimmed = new T[found];
             Array.Copy(loaded, trimmed, found);
             return trimmed;
+        }
+
+        /// <summary>
+        /// #1301: a gib category keeps only prefabs that meet the gib asset contract
+        /// (<see cref="BloodFXGibPrefabContract"/>). Each rejected prefab logs one warning.
+        /// </summary>
+        private static GameObject[] LoadGibCategory(string[] names, string categoryKey)
+        {
+            return KeepValid(LoadCategory(names, categoryKey), categoryKey, DescribeGibViolation);
+        }
+
+        /// <summary>#1301: a footprint category keeps only prefabs with an HDRP DecalProjector on the root.</summary>
+        private static GameObject[] LoadFootprintCategory(string[] names, string categoryKey)
+        {
+            return KeepValid(LoadCategory(names, categoryKey), categoryKey, DescribeFootprintViolation);
+        }
+
+        private static GameObject[] KeepValid(
+            GameObject[] prefabs, string categoryKey, Func<GameObject, string> describeViolation)
+        {
+            int kept = 0;
+            for (int i = 0; i < prefabs.Length; i++)
+            {
+                string violation = describeViolation(prefabs[i]);
+                if (violation != null)
+                {
+                    BloodFXBootstrap.Log?.LogWarning(
+                        $"[Y4NGZCompany.BloodFX] Manifest category '{categoryKey}' prefab '{prefabs[i].name}' "
+                        + $"rejected: {violation}.");
+                    continue;
+                }
+
+                prefabs[kept++] = prefabs[i];
+            }
+
+            if (kept == prefabs.Length)
+                return prefabs;
+
+            var trimmed = new GameObject[kept];
+            Array.Copy(prefabs, trimmed, kept);
+            return trimmed;
+        }
+
+        private static string DescribeGibViolation(GameObject prefab)
+        {
+            MeshFilter[] filters = prefab.GetComponentsInChildren<MeshFilter>(true);
+            MeshFilter filter = filters.Length == 1 ? filters[0] : null;
+            Collider[] rootColliders = prefab.GetComponents<Collider>();
+            Collider rootCollider = rootColliders.Length == 1 ? rootColliders[0] : null;
+
+            var shape = new BloodFXGibPrefabShape(
+                filters.Length,
+                filter != null && filter.sharedMesh != null,
+                filter != null && filter.GetComponent<MeshRenderer>() != null,
+                prefab.GetComponentsInChildren<SkinnedMeshRenderer>(true).Length,
+                prefab.GetComponentsInChildren<Collider>(true).Length,
+                rootColliders.Length,
+                rootCollider is BoxCollider || rootCollider is SphereCollider || rootCollider is CapsuleCollider,
+                prefab.GetComponentsInChildren<Rigidbody>(true).Length);
+            return BloodFXGibPrefabContract.FindViolation(shape);
+        }
+
+        private static string DescribeFootprintViolation(GameObject prefab)
+        {
+            return prefab.GetComponent<UnityEngine.Rendering.HighDefinition.DecalProjector>() != null
+                ? null
+                : "needs an HDRP DecalProjector on its root";
+        }
+
+        /// <summary>#1301 phase 2: a mist is particles only (<see cref="BloodFXMistPrefabContract"/>).</summary>
+        private static string DescribeMistViolation(GameObject prefab)
+        {
+            return BloodFXMistPrefabContract.FindViolation(
+                prefab.GetComponentsInChildren<ParticleSystem>(true).Length,
+                prefab.GetComponentsInChildren<MonoBehaviour>(true).Length);
+        }
+
+        /// <summary>
+        /// #1301 G3, #1439 W9-D1: a graph prefab (the plume, the wound set) is one VFX Graph on the
+        /// prefab root and no script, because a pooled instance is played by its driver, never by
+        /// its own code.
+        /// </summary>
+        private static string DescribeGraphViolation(GameObject prefab)
+        {
+            VisualEffect effect = prefab.GetComponent<VisualEffect>();
+            if (effect == null || effect.visualEffectAsset == null)
+                return "needs a VisualEffect with its graph on the root";
+
+            int scripts = prefab.GetComponentsInChildren<MonoBehaviour>(true).Length;
+            return scripts > 0 ? $"carries {scripts} script component(s); a graph prefab is a graph only" : null;
+        }
+
+        /// <summary>
+        /// #1439 W9-D1: a wound graph is a graph prefab whose graph also exposes the three colours
+        /// <see cref="BloodFXTint.ApplyGraphTint"/> writes, so a green creature can never get red blood.
+        /// </summary>
+        private static string DescribeWoundGraphViolation(GameObject prefab)
+        {
+            string violation = DescribeGraphViolation(prefab);
+            if (violation != null)
+                return violation;
+
+            var exposed = new List<VFXExposedProperty>();
+            prefab.GetComponent<VisualEffect>().visualEffectAsset.GetExposedProperties(exposed);
+            string[] required = BloodFXTint.GraphColorProperties;
+            for (int i = 0; i < required.Length; i++)
+            {
+                if (!exposed.Exists(p => p.name == required[i] && p.type == typeof(Vector4)))
+                    return $"its graph does not expose '{required[i]}' as a Vector4, so it could not take a creature's blood colour";
+            }
+
+            return null;
+        }
+
+        private static GameObject[] LoadWoundGraphs(
+            BloodFXManifestPlan plan, BloodFXOptionalCategories category, string[] names, string label)
+        {
+            return plan.IsListed(category)
+                ? KeepValid(LoadCategory(names, label), label, DescribeWoundGraphViolation)
+                : Array.Empty<GameObject>();
         }
 
         private static AssetBundle FindLoadedBundle(BloodFXManifest manifest)
@@ -456,31 +780,13 @@ namespace Y4NGZCompany.Experience.BloodFX
 
         // ------------------------------------------------------------------ types
 
-        [Serializable]
-        private sealed class BloodFXManifest
-        {
-            public int version = 0;
-            public BloodFXManifestCategories categories = null;
-        }
-
-        [Serializable]
-        private sealed class BloodFXManifestCategories
-        {
-            public string[] burst = new string[0];
-            public string[] chute = new string[0];
-            public string[] spray = new string[0];
-            public string[] wound = new string[0];
-            public string[] wall = new string[0];
-            public string[] spots = new string[0];
-            public string[] body = new string[0];
-            public string[] puddle = new string[0];
-            public string[] vfx_spike = new string[0];
-        }
+        // The manifest DTOs live in BloodFXManifest.cs (plain BCL, read by the regression suite).
 
         /// <summary>
-        /// A reusable particle instance. Original burst counts and start colours are captured once
-        /// at pool build so the per-hit intensity scale and the per-species tint (#120) write
-        /// structs only and never allocate.
+        /// A reusable particle instance. Original burst counts, shapes and start speeds are captured
+        /// once at pool build so a play writes structs only and never allocates; the per-species tint
+        /// (#120, #1439) is a renderer property block written from one shared block, so it never
+        /// allocates either.
         /// </summary>
         internal sealed class PooledParticle
         {
@@ -488,18 +794,46 @@ namespace Y4NGZCompany.Experience.BloodFX
             private readonly ParticleSystem[] _systems;
             private readonly ParticleSystem.Burst[][] _originalBursts;
             private readonly float[][] _originalCounts;
-            private readonly ParticleSystem.MinMaxGradient[] _originalStartColors;
+
+            /// <summary>
+            /// Every particle renderer of the instance, children and sub-emitters included: the
+            /// blood colour lives in their material, so they are what a tint writes.
+            /// </summary>
+            private readonly ParticleSystemRenderer[] _renderers;
+
+            /// <summary>
+            /// Whether the renderers still carry a tint block from an earlier play. The pool is
+            /// round robin and shared across species, so the next untinted play has to clear it;
+            /// while it is false the untinted path writes nothing at all.
+            /// </summary>
+            private bool _blockSet;
+
+            /// <summary>
+            /// False for a system another system of the instance uses as a sub-emitter: its parent
+            /// triggers it, and playing it by itself would add an emission the prefab never shows.
+            /// </summary>
+            private readonly bool[] _playsByItself;
 
             /// <summary>
             /// The prefab's authored local scale, captured once (#147).
             ///
-            /// Same reason the authored burst counts and start colours above are captured: the pool
-            /// is round robin and shared, so every value a <see cref="Play"/> overwrites has to be
-            /// recoverable or the first caller to scale an instance up leaves it that size for
-            /// every caller after it. Read before anything in this constructor touches the
-            /// transform, so it is the authored number and not a number this class already changed.
+            /// Same reason the authored burst counts above are captured: the pool is round robin and
+            /// shared, so every value a <see cref="Play"/> overwrites has to be recoverable or the
+            /// first caller to scale an instance up leaves it that size for every caller after it.
+            /// Read before anything in this constructor touches the transform, so it is the authored
+            /// number and not a number this class already changed.
             /// </summary>
             private readonly Vector3 _baseScale;
+
+            /// <summary>
+            /// Each system's authored shape and start speed, captured once. <see cref="PlayCone"/>
+            /// rewrites them; the next <see cref="Play"/> writes them back (<see cref="_thrown"/>), so a
+            /// recycled instance never keeps the cone or the speed of the play before.
+            /// </summary>
+            private readonly AuthoredMotion[] _authoredMotion;
+
+            /// <summary>The last play was a <see cref="PlayCone"/>: the systems still carry its shape and speed.</summary>
+            private bool _thrown;
 
             internal PooledParticle(GameObject instance)
             {
@@ -508,7 +842,11 @@ namespace Y4NGZCompany.Experience.BloodFX
                 _systems = instance.GetComponentsInChildren<ParticleSystem>(true);
                 _originalBursts = new ParticleSystem.Burst[_systems.Length][];
                 _originalCounts = new float[_systems.Length][];
-                _originalStartColors = new ParticleSystem.MinMaxGradient[_systems.Length];
+                _authoredMotion = new AuthoredMotion[_systems.Length];
+                _renderers = instance.GetComponentsInChildren<ParticleSystemRenderer>(true);
+                _playsByItself = new bool[_systems.Length];
+                for (int i = 0; i < _systems.Length; i++)
+                    _playsByItself[i] = !IsSubEmitterOfAnother(_systems, i);
 
                 for (int i = 0; i < _systems.Length; i++)
                 {
@@ -519,6 +857,16 @@ namespace Y4NGZCompany.Experience.BloodFX
                     ParticleSystem.CollisionModule collision = system.collision;
                     collision.enabled = false;
 
+                    // Only Play starts an instance: activating it must not start a second play,
+                    // and a pooled instance is reused for the session, so it never destroys itself.
+                    ParticleSystem.MainModule main = system.main;
+                    main.playOnAwake = false;
+                    if (main.stopAction == ParticleSystemStopAction.Destroy)
+                        main.stopAction = ParticleSystemStopAction.None;
+
+                    ParticleSystem.ShapeModule shape = system.shape;
+                    _authoredMotion[i] = new AuthoredMotion(shape.enabled, shape.shapeType, shape.angle, shape.radius, shape.rotation, main.startSpeed);
+
                     ParticleSystem.EmissionModule emission = system.emission;
                     var bursts = new ParticleSystem.Burst[emission.burstCount];
                     emission.GetBursts(bursts);
@@ -528,38 +876,79 @@ namespace Y4NGZCompany.Experience.BloodFX
                     for (int b = 0; b < bursts.Length; b++)
                         counts[b] = bursts[b].count.constant;
                     _originalCounts[i] = counts;
-
-                    // The pool is round robin and shared across species, so a tinted play must be
-                    // undoable — without the authored value stored here, one insect hit would turn
-                    // that instance green for every human who bleeds through it afterwards.
-                    _originalStartColors[i] = system.main.startColor;
                 }
 
                 foreach (Light light in instance.GetComponentsInChildren<Light>(true))
                     UnityEngine.Object.Destroy(light);
 
-                foreach (ParticleSystemRenderer renderer in instance.GetComponentsInChildren<ParticleSystemRenderer>(true))
+                foreach (ParticleSystemRenderer renderer in _renderers)
                 {
                     renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
                     renderer.receiveShadows = false;
                 }
             }
 
+            private static bool IsSubEmitterOfAnother(ParticleSystem[] systems, int index)
+            {
+                ParticleSystem candidate = systems[index];
+                for (int i = 0; i < systems.Length; i++)
+                {
+                    if (i == index)
+                        continue;
+
+                    ParticleSystem.SubEmittersModule subEmitters = systems[i].subEmitters;
+                    if (!subEmitters.enabled)
+                        continue;
+
+                    for (int s = 0; s < subEmitters.subEmittersCount; s++)
+                    {
+                        if (subEmitters.GetSubEmitterSystem(s) == candidate)
+                            return true;
+                    }
+                }
+
+                return false;
+            }
+
             /// <summary>
-            /// Fire the instance. <paramref name="tint"/> follows the
-            /// <see cref="BloodFXTint"/> alpha sentinel: a non-positive alpha restores the authored
-            /// start colour instead of applying one, which is what keeps human blood byte-identical
-            /// to the look that already has an in-game verdict.
+            /// Fire the instance with its authored shape and start speed. <paramref name="tint"/> follows the
+            /// <see cref="BloodFXTint"/> alpha sentinel: a positive alpha writes the tinted blood
+            /// colours into each renderer's property block. A non-positive alpha writes nothing to
+            /// a renderer that was never tinted, and clears the block a recycled instance still
+            /// carries from an earlier tinted play, so the shared material draws exactly as authored
+            /// again; that is what keeps human blood byte-identical to the look that already has an
+            /// in-game verdict.
             ///
-            /// <paramref name="scale"/> multiplies the authored size (#147). <b>It is a separate
-            /// lever from <paramref name="emissionMultiplier"/>, not a duplicate of it</b>: the
-            /// emission multiplier rewrites burst COUNTS, so turning it up puts more particles in
-            /// the same volume. Until this parameter existed there was no size control anywhere in
-            /// the system, and every burst since it shipped has been the size it was authored at —
-            /// tuned for a player wound seen at melee range. Pass 1f for that authored size.
+            /// <paramref name="scale"/> multiplies the authored size. <b>It is a separate lever from
+            /// <paramref name="emissionMultiplier"/>, not a duplicate of it</b>: the emission
+            /// multiplier rewrites burst COUNTS, so turning it up puts more particles in the same
+            /// volume. Pass 1f for the authored size, tuned for a player wound seen at melee range.
+            /// <see cref="PlayCone"/> adds the start speed and a cone along a heading.
             /// </summary>
             internal void Play(
                 Vector3 position, Quaternion rotation, float emissionMultiplier, Color tint, float scale)
+            {
+                Fire(position, rotation, emissionMultiplier, tint, scale, false, 1f, 0f, 0f);
+            }
+
+            /// <summary>
+            /// <see cref="Play"/> thrown along <paramref name="heading"/>: every system emits from a
+            /// cone of <paramref name="coneHalfAngleDegrees"/> half-angle and
+            /// <paramref name="coneRadius"/> base radius (local metres, so it grows with
+            /// <paramref name="scale"/>) whose axis is the heading, at its authored start speed times
+            /// <paramref name="speedMultiplier"/>. A zero heading keeps the identity rotation.
+            /// </summary>
+            internal void PlayCone(
+                Vector3 position, Vector3 heading, float emissionMultiplier, Color tint, float scale,
+                float speedMultiplier, float coneHalfAngleDegrees, float coneRadius)
+            {
+                Quaternion rotation = heading.sqrMagnitude > 0.0001f ? Quaternion.LookRotation(heading) : Quaternion.identity;
+                Fire(position, rotation, emissionMultiplier, tint, scale, true, speedMultiplier, coneHalfAngleDegrees, coneRadius);
+            }
+
+            private void Fire(
+                Vector3 position, Quaternion rotation, float emissionMultiplier, Color tint, float scale,
+                bool cone, float speedMultiplier, float coneHalfAngleDegrees, float coneRadius)
             {
                 if (_instance == null || _systems.Length == 0)
                     return;
@@ -571,6 +960,7 @@ namespace Y4NGZCompany.Experience.BloodFX
                 t.localScale = _baseScale * Mathf.Max(0.01f, scale);
 
                 bool tinted = BloodFXTint.IsTinted(tint);
+                ApplyRendererTint(tinted, tint);
 
                 for (int i = 0; i < _systems.Length; i++)
                 {
@@ -578,7 +968,8 @@ namespace Y4NGZCompany.Experience.BloodFX
                     if (system == null)
                         continue;
 
-                    ApplyStartColor(system, i, tinted, tint);
+                    if (cone || _thrown)
+                        WriteMotion(system, _authoredMotion[i], cone, speedMultiplier, coneHalfAngleDegrees, coneRadius);
 
                     ParticleSystem.Burst[] originals = _originalBursts[i];
                     if (originals.Length == 0)
@@ -594,34 +985,119 @@ namespace Y4NGZCompany.Experience.BloodFX
                     }
                 }
 
+                _thrown = cone;
+
                 _instance.SetActive(true);
 
-                ParticleSystem root = _systems[0];
-                root.Clear(withChildren: true);
-                root.Play(withChildren: true);
+                // Play alone does not restart a system that is still playing, so a recycled
+                // instance would carry on past its bursts and emit nothing. Stop resets every
+                // system's time and clears the particles left from its last play (world-space
+                // ones included, sub-emitters too). Each system that plays by itself is then played
+                // on its own, so a prefab whose root carries no system, or whose systems are
+                // siblings, restarts whole; sub-emitters stay with the parent that triggers them.
+                for (int i = 0; i < _systems.Length; i++)
+                {
+                    if (_systems[i] != null)
+                        _systems[i].Stop(withChildren: false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                }
+
+                for (int i = 0; i < _systems.Length; i++)
+                {
+                    if (_systems[i] != null && _playsByItself[i])
+                        _systems[i].Play(withChildren: false);
+                }
             }
 
             /// <summary>
-            /// Recolour one system, or put its authored colour back.
-            ///
-            /// Only the HUE is replaced. The authored alpha is kept when the system's start colour is
-            /// a plain constant, because that is the channel the prefabs use to set a system's weight
-            /// in the blend — the colour-over-lifetime gradient is white-to-transparent-white and
-            /// carries no hue of its own, which is the property that makes tinting work at all.
+            /// The authored shape and start speed, or a cone along the transform's forward axis at the
+            /// authored speed times <paramref name="speedMultiplier"/>.
             /// </summary>
-            private void ApplyStartColor(ParticleSystem system, int index, bool tinted, Color tint)
+            private static void WriteMotion(
+                ParticleSystem system, in AuthoredMotion authored, bool cone, float speedMultiplier, float coneHalfAngleDegrees, float coneRadius)
             {
+                ParticleSystem.ShapeModule shape = system.shape;
                 ParticleSystem.MainModule main = system.main;
-                ParticleSystem.MinMaxGradient authored = _originalStartColors[index];
-
-                if (!tinted)
+                if (!cone)
                 {
-                    main.startColor = authored;
+                    shape.enabled = authored.ShapeEnabled;
+                    shape.shapeType = authored.ShapeType;
+                    shape.angle = authored.Angle;
+                    shape.radius = authored.Radius;
+                    shape.rotation = authored.Rotation;
+                    main.startSpeed = authored.StartSpeed;
                     return;
                 }
 
-                float alpha = authored.mode == ParticleSystemGradientMode.Color ? authored.color.a : 1f;
-                main.startColor = new ParticleSystem.MinMaxGradient(new Color(tint.r, tint.g, tint.b, alpha));
+                shape.enabled = true;
+                shape.shapeType = ParticleSystemShapeType.Cone;
+                shape.angle = coneHalfAngleDegrees;
+                shape.radius = coneRadius;
+                shape.rotation = Vector3.zero;
+                main.startSpeed = Scaled(authored.StartSpeed, speedMultiplier);
+            }
+
+            /// <summary>
+            /// <paramref name="curve"/> times <paramref name="factor"/> in every mode: both constants
+            /// and the curve multiplier. <c>main.startSpeedMultiplier</c> would not do: it is the
+            /// curve's one scalar, which Random Between Two Constants (the burst and spray prefabs)
+            /// reads as its maximum alone.
+            /// </summary>
+            private static ParticleSystem.MinMaxCurve Scaled(ParticleSystem.MinMaxCurve curve, float factor)
+            {
+                curve.constantMin *= factor;
+                curve.constantMax *= factor;
+                curve.curveMultiplier *= factor;
+                return curve;
+            }
+
+            /// <summary>
+            /// Write, clear or leave the renderers' tint block, as <see cref="BloodFXTintRule.RendererStep"/>
+            /// answers. The block is read at draw time, so writing it before the systems restart
+            /// colours the first frame too.
+            /// </summary>
+            private void ApplyRendererTint(bool tinted, Color tint)
+            {
+                switch (BloodFXTintRule.RendererStep(tinted, _blockSet))
+                {
+                    case BloodFXRendererTintStep.Apply:
+                        for (int i = 0; i < _renderers.Length; i++)
+                        {
+                            if (_renderers[i] != null && BloodFXTint.ApplyParticleTint(_renderers[i], tint))
+                                _blockSet = true;
+                        }
+
+                        break;
+                    case BloodFXRendererTintStep.Clear:
+                        for (int i = 0; i < _renderers.Length; i++)
+                        {
+                            if (_renderers[i] != null)
+                                BloodFXTint.ClearParticleTint(_renderers[i]);
+                        }
+
+                        _blockSet = false;
+                        break;
+                }
+            }
+
+            private readonly struct AuthoredMotion
+            {
+                internal readonly bool ShapeEnabled;
+                internal readonly ParticleSystemShapeType ShapeType;
+                internal readonly float Angle;
+                internal readonly float Radius;
+                internal readonly Vector3 Rotation;
+                internal readonly ParticleSystem.MinMaxCurve StartSpeed;
+
+                internal AuthoredMotion(
+                    bool shapeEnabled, ParticleSystemShapeType shapeType, float angle, float radius, Vector3 rotation, ParticleSystem.MinMaxCurve startSpeed)
+                {
+                    ShapeEnabled = shapeEnabled;
+                    ShapeType = shapeType;
+                    Angle = angle;
+                    Radius = radius;
+                    Rotation = rotation;
+                    StartSpeed = startSpeed;
+                }
             }
         }
     }

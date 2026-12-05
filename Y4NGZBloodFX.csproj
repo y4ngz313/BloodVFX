@@ -5,7 +5,7 @@
     <AssemblyName>Y4NGZBloodFX</AssemblyName>
     <RootNamespace>Y4NGZBloodFX</RootNamespace>
     <Description>Blood and gore visual effects for Y4NGZ mods</Description>
-    <Version>1.0.0</Version>
+    <Version>1.1.9</Version>
   </PropertyGroup>
 
   <PropertyGroup>
@@ -16,8 +16,8 @@
   <PropertyGroup>
     <!-- Two-layout hazard, same as the sibling projects: prefer whichever directory a
          profile already has, newest (mod-manager-imported) layout first. -->
-    <DeployTarget Condition="'$(DeployTarget)' == '' and Exists('$(BepInExPlugins)\Y4NGZBloodFX')">$(BepInExPlugins)\Y4NGZBloodFX</DeployTarget>
-    <DeployTarget Condition="'$(DeployTarget)' == ''">$(BepInExPlugins)\y4ngz-Y4NGZBloodFX</DeployTarget>
+    <DeployTarget Condition="'$(DeployTarget)' == '' and '$(TestProfileRoot)' != '' and Exists('$(BepInExPlugins)\Y4NGZBloodFX')">$(BepInExPlugins)\Y4NGZBloodFX</DeployTarget>
+    <DeployTarget Condition="'$(DeployTarget)' == '' and '$(TestProfileRoot)' != ''">$(BepInExPlugins)\y4ngz-Y4NGZBloodFX</DeployTarget>
   </PropertyGroup>
 
   <ItemGroup>
@@ -66,15 +66,24 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The schema migration's file reader and atomic writer, shared with Y4NGZCore without a reference to it. -->
+    <Compile Include="../Y4NGZCore/Core/Configuration/ConfigValuesFile.cs" Link="Compat/ConfigValuesFile.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- Blood VFX bundle deployed as .bundle (NOT .lethalbundle) so LethalLevelLoader does not
          auto-load it and break our own AssetBundle.LoadFromFile call. -->
     <Content Include="$(BloodFXBundleSourcePath)" Link="y4ngz-bloodfx.bundle" CopyToOutputDirectory="Always" Condition="Exists('$(BloodFXBundleSourcePath)')" />
     <Content Include="$(BloodFXManifestSourcePath)" Link="y4ngz-bloodfx.manifest.json" CopyToOutputDirectory="Always" Condition="Exists('$(BloodFXManifestSourcePath)')" />
   </ItemGroup>
 
-  <!-- No netcode-patch: this assembly declares no [ServerRpc]/[ClientRpc] members and
-       no NetworkBehaviour subclasses. The decal work is client-local; Bundy drives it
-       through a bridge that is already running on each client. -->
+  <!-- No netcode-patch: this assembly declares no [ServerRpc]/[ClientRpc]/[Rpc] members and no
+       NetworkVariables. Its own netcode is Unity Netcode named messages (Y4NGZ.BloodFX.*.v1:
+       handshake and policy, gib claim/outcome/snapshot, footprint relay/snapshot); Bundy drives the
+       decal work through a bridge already running on each client. Its one NetworkBehaviour,
+       BloodFXHeadBody (#1301), only inherits GrabbableObject's woven RPCs: NGO registers and
+       dispatches them by runtime type through the base class's __initializeRpcs override, so it
+       needs no weaving of its own. -->
   <Target Name="DeployY4NGZBloodFX" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
     <CallTarget Targets="DeployY4NGZAssemblyWithStamp" />
     <ItemGroup>

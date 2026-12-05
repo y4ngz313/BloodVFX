@@ -3,60 +3,35 @@ using System.Text;
 using GameNetcodeStuff;
 using HarmonyLib;
 using UnityEngine;
-using UnityEngine.Rendering;
-using UnityEngine.Rendering.HighDefinition;
 
 namespace Y4NGZCompany.Experience.BloodFX
 {
     /// <summary>
     /// Controls WHICH surfaces this system's decals are allowed to land on.
     ///
-    /// An HDRP DecalProjector paints every decal-receiving surface inside its box, so the
-    /// torso projector caught the revolver held in front of the chest during the first
-    /// in-game test. Two mechanisms fix that, and this class owns both:
+    /// An HDRP DecalProjector paints every decal-receiving surface inside its box, so a torso
+    /// projector catches the revolver held in front of the chest. The fix is a material-level
+    /// opt-out: HDRP Lit exposes `_SupportDecals`; clearing it (plus the `_DISABLE_DECALS`
+    /// keyword and moving the material out of the 2225..2500 "opaque decal" render-queue range
+    /// HDRP uses to build its decal depth-prepass list) makes a surface stop receiving decals
+    /// entirely. Applied to every GrabbableObject material. Materials are shared assets, so one
+    /// marking covers every instance — which is exactly what we want: items should never receive
+    /// blood, or any other decal.
     ///
-    ///   (a) Decal layers — only usable when the game's HDRP asset has supportDecalLayers
-    ///       on. Body projectors move to DecalLayer7 and only the damaged player's body
-    ///       renderers get that bit in their renderingLayerMask. Surgical; nothing else in
-    ///       the volume can receive.
-    ///   (b) Material-level opt-out — HDRP Lit exposes `_SupportDecals`; clearing it (plus
-    ///       the `_DISABLE_DECALS` keyword and moving the material out of the 2225..2500
-    ///       "opaque decal" render-queue range HDRP uses to build its decal depth-prepass
-    ///       list) makes a surface stop receiving decals entirely. Applied to every
-    ///       GrabbableObject material. Materials are shared assets, so one marking covers
-    ///       every instance — which is exactly what we want: items should never receive
-    ///       blood, or any other decal.
-    ///
-    /// RESOLVED 2026-07-30 by in-game test — (a) IS UNUSABLE IN THIS BUILD, and the static
-    /// and runtime evidence only look contradictory:
-    ///   - Runtime probe reports supportDecalLayers=TRUE on the live HDRP asset.
-    ///   - Static scan of the shipped v81 data finds the decal-layer shader keyword string
-    ///     "DECAL_LAYERS" in ZERO of globalgamemanagers*, level*, sharedassets*,
-    ///     resources.assets — every decal-layer shader variant was stripped at build time.
-    /// An asset flag with no shader variants behind it means a projector on a non-default
-    /// decal layer draws NOTHING: body decals placed on DecalLayer7 were logged, counted,
-    /// and completely invisible, even though the suit audited as receivesDecals=true.
-    /// So body decals now use the default layer and (b) is the sole protection for items.
-    /// (a) survives behind the off-by-default "Isolate Body Decals On Decal Layer" config.
-    /// Do not trust supportDecalLayers here; trust the keyword scan.
+    /// Decal layers cannot do that job in this build. The live HDRP asset reports
+    /// supportDecalLayers=TRUE, but the shipped v81 data carries the decal-layer shader keyword
+    /// "DECAL_LAYERS" in none of globalgamemanagers*, level*, sharedassets* or resources.assets:
+    /// every decal-layer shader variant was stripped at build time, so a projector on a
+    /// non-default decal layer draws NOTHING. Every decal therefore uses the default layer.
     ///
     /// "_DISABLE_DECALS" by contrast IS present (globalgamemanagers.assets,
     /// sharedassets1.assets, sharedassets3.assets), so that shader_feature variant is in the
     /// build and toggling the keyword at runtime — in either direction — takes effect. That
-    /// is what makes both (b) and its inverse (EnsureSurfaceReceivesDecals, which turns
+    /// is what makes both the opt-out and its inverse (EnsureSurfaceReceivesDecals, which turns
     /// decal reception ON for interior wall materials that shipped with it off) work.
     /// </summary>
     public static class BloodFXDecalSurfaces
     {
-        /// <summary>
-        /// HDRP packs decal layers into bits 0..7 of Renderer.renderingLayerMask and light
-        /// layers into bits 8..15 (HDRenderPipeline sets defaultRenderingLayerMask = 257,
-        /// i.e. bit0 | bit8). DecalLayerEnum.DecalLayer7 is bit 7.
-        /// </summary>
-        private const uint BodyDecalLayerBit = 1u << 7;
-
-        internal const DecalLayerEnum BodyDecalLayer = DecalLayerEnum.DecalLayer7;
-
         // HDRenderQueue boundaries (Unity.RenderPipelines.HighDefinition.Runtime, v14):
         //   2000 opaque             2225 opaque + receives decals
         //   2450 opaque alpha-test  2475 opaque alpha-test + receives decals
@@ -72,67 +47,21 @@ namespace Y4NGZCompany.Experience.BloodFX
         private static readonly HashSet<int> ShieldedMaterials = new HashSet<int>();
         private static readonly HashSet<int> ReceptiveMaterials = new HashSet<int>();
         private static readonly HashSet<int> AuditedPlayers = new HashSet<int>();
-        private static readonly HashSet<int> DecalLayeredPlayers = new HashSet<int>();
 
-        private static bool _probed;
-        private static bool _decalLayersSupported;
+        // #1301 per-instance receiver repair for the player and corpse renderers. Copies this
+        // class made and installed, one per (renderer, material slot).
+        private const string HdrpLitShaderName = "HDRP/Lit";
+        private static readonly List<OwnedMaterial> OwnedMaterials = new List<OwnedMaterial>(8);
+        private static readonly List<Material> SlotScratch = new List<Material>(4);
+        private static readonly HashSet<long> UnsupportedReceivers = new HashSet<long>();
+
+        // (renderer, material) pairs already found unsupported or unrepairable this round, skipped
+        // before any classify or copy so a modded suit costs nothing per wound after the first.
+        private static readonly HashSet<long> SkippedReceiverSlots = new HashSet<long>();
+
         private static bool _itemPrefabsSwept;
         private static int _shieldedMaterialCount;
         private static int _receptiveMaterialCount;
-
-        /// <summary>What the live HDRP asset claims. See the class remarks: it lies in this build.</summary>
-        internal static bool DecalLayersSupported
-        {
-            get
-            {
-                Probe();
-                return _decalLayersSupported;
-            }
-        }
-
-        /// <summary>
-        /// Whether body decals should be isolated onto their own decal layer. Needs BOTH the
-        /// pipeline flag and the opt-in config, because the flag alone proved untrustworthy:
-        /// the shipped shaders have no DECAL_LAYERS variants, so layered decals never draw.
-        /// </summary>
-        internal static bool BodyDecalLayerIsolationActive =>
-            (BloodFXBootstrap.IsolateBodyDecalsOnDecalLayer?.Value ?? false) && DecalLayersSupported;
-
-        internal static string ActivePathName =>
-            BodyDecalLayerIsolationActive ? "decalLayers+materials" : "materials";
-
-        // ------------------------------------------------------------------ probe
-
-        /// <summary>
-        /// One-time read of the live HDRP asset. Logged unconditionally (not behind Debug
-        /// Logging) because the answer decides which anti-bleed path is even possible.
-        /// </summary>
-        internal static void Probe()
-        {
-            if (_probed)
-                return;
-
-            _probed = true;
-
-            var asset = GraphicsSettings.currentRenderPipeline as HDRenderPipelineAsset;
-            if (asset == null)
-            {
-                BloodFXBootstrap.Log?.LogWarning(
-                    "[Y4NGZCompany.BloodFX] HDRP asset probe: GraphicsSettings.currentRenderPipeline is not an "
-                    + "HDRenderPipelineAsset; assuming decal layers unsupported (material path only).");
-                return;
-            }
-
-            RenderPipelineSettings settings = asset.currentPlatformRenderPipelineSettings;
-            _decalLayersSupported = settings.supportDecals && settings.supportDecalLayers;
-
-            BloodFXBootstrap.Log?.LogInfo(
-                "[Y4NGZCompany.BloodFX] HDRP asset probe: "
-                + $"asset='{asset.name}', supportDecals={settings.supportDecals}, "
-                + $"supportDecalLayers={settings.supportDecalLayers}, "
-                + $"defaultRenderingLayerMask={GraphicsSettings.defaultRenderingLayerMask}, "
-                + $"anti-bleed path='{(_decalLayersSupported ? "decalLayers+materials" : "materials")}'.");
-        }
 
         // ------------------------------------------------------- material shielding
 
@@ -246,9 +175,109 @@ namespace Y4NGZCompany.Experience.BloodFX
 
         // ------------------------------------------- room surfaces (inverse of shield)
 
+        /// <summary>How <see cref="EnsureSurfaceReceivesDecals"/> found the renderer behind a hit collider.</summary>
+        internal enum SurfaceSource : byte
+        {
+            /// <summary>No enabled renderer covers the hit point.</summary>
+            None,
+
+            /// <summary>The collider's own renderer.</summary>
+            Self,
+
+            /// <summary>The nearest renderer on an ancestor of the collider.</summary>
+            Parent,
+
+            /// <summary>A renderer below the collider, found by the bounds search.</summary>
+            Child,
+
+            /// <summary>A renderer near the collider (under one of its nearest ancestors), found by the bounds search.</summary>
+            Bounds,
+
+            /// <summary>The collider's own renderer is disabled (a collision mesh) and no other renderer covers the point.</summary>
+            Disabled,
+
+            /// <summary>A TerrainCollider: drawn by its Terrain, never a renderer; not searched, no material touched.</summary>
+            Terrain
+        }
+
+        /// <summary>Whether the surface a world decal landed on can show it, after any repair.</summary>
+        internal enum SurfaceState : byte
+        {
+            /// <summary>Already in HDRP's opaque decal band.</summary>
+            Receives,
+
+            /// <summary>Moved into the opaque decal band by this call.</summary>
+            Repaired,
+
+            /// <summary>No renderer resolved (see <see cref="SurfaceSource"/>).</summary>
+            NoRenderer,
+
+            /// <summary>The renderer has no materials.</summary>
+            NoMaterials,
+
+            /// <summary>Transparent (queue above 2500): the repair cannot move it.</summary>
+            Transparent,
+
+            /// <summary>Still outside the decal band after the repair.</summary>
+            Blocked,
+
+            /// <summary>Does not receive and "Show Blood On Facility Walls" is off.</summary>
+            RepairOff,
+
+            /// <summary>An item material the decal shield owns; never un-shielded.</summary>
+            ItemShielded
+        }
+
         /// <summary>
-        /// Audit — and, when "Enable Decals On Room Materials" is on, fix — the surface a
-        /// world blood decal just landed on.
+        /// What one <see cref="EnsureSurfaceReceivesDecals"/> call found: how the renderer was
+        /// resolved, the surface's state and the material that state belongs to. When the hit
+        /// sub-mesh is known (<see cref="HitMaterial"/>) the state is that material's; otherwise
+        /// it is the best state among every resolved material.
+        /// </summary>
+        internal readonly struct SurfaceRepair
+        {
+            internal readonly SurfaceSource Source;
+            internal readonly SurfaceState State;
+            internal readonly Renderer Renderer;
+            internal readonly Material Material;
+            internal readonly bool HitMaterial;
+
+            internal SurfaceRepair(SurfaceSource source, SurfaceState state, Renderer renderer, Material material, bool hitMaterial)
+            {
+                Source = source;
+                State = state;
+                Renderer = renderer;
+                Material = material;
+                HitMaterial = hitMaterial;
+            }
+
+            internal bool Receives => State == SurfaceState.Receives || State == SurfaceState.Repaired;
+        }
+
+        // Renderer bounds are grown by this much (m) on every side before testing a hit point.
+        private const float SurfaceBoundsMargin = 0.1f;
+
+        // Bounds search: the collider and at most this many ancestors up (a tile's own root, not the
+        // dungeon), never into a scene root or an ancestor with more direct children than
+        // SurfaceSearchMaxChildren (an outdoor environment root), at most this many candidates kept
+        // per collider, at most this many renderers repaired for one hit.
+        private const int SurfaceSearchDepth = 2;
+        private const int SurfaceSearchMaxChildren = 64;
+        private const int MaxSurfaceCandidates = 128;
+        private const int MaxResolvedRenderers = 4;
+        private const int MaxCachedColliders = 256;
+        private const int MaxCachedCandidates = 8192;
+
+        private static readonly Dictionary<int, CandidateSpan> SurfaceCandidates = new Dictionary<int, CandidateSpan>(64);
+        private static readonly List<Renderer> CandidateRenderers = new List<Renderer>(256);
+        private static readonly List<Bounds> CandidateBounds = new List<Bounds>(256);
+        private static readonly List<MeshRenderer> SearchScratch = new List<MeshRenderer>(256);
+        private static readonly List<Renderer> ResolvedRenderers = new List<Renderer>(MaxResolvedRenderers);
+        private static readonly List<Material> RoomMaterialScratch = new List<Material>(4);
+
+        /// <summary>
+        /// Audit — and, when "Show Blood On Facility Walls" is on, fix — the surface a
+        /// world blood decal just landed on at <paramref name="point"/>, and say what it found.
         ///
         /// Floors showed blood and walls never did, from identical placement code, because
         /// the interior wall/tile materials ship with HDRP's "Receive Decals" cleared. This
@@ -259,59 +288,312 @@ namespace Y4NGZCompany.Experience.BloodFX
         /// Only ever reached for colliders that already passed the item/player/enemy
         /// rejection filter, i.e. static room geometry, and shielded item materials are
         /// skipped explicitly so the two systems can never fight over one material.
+        /// <paramref name="triangleIndex"/> is the hit's (-1 when unknown); it names the hit
+        /// sub-mesh of a multi-material tile mesh, so the returned state is the hit material's.
         /// </summary>
-        internal static void EnsureSurfaceReceivesDecals(Collider collider, StringBuilder verbose)
+        internal static SurfaceRepair EnsureSurfaceReceivesDecals(Collider collider, Vector3 point, int triangleIndex, StringBuilder verbose)
         {
             if (collider == null)
-                return;
+                return new SurfaceRepair(SurfaceSource.None, SurfaceState.NoRenderer, null, null, false);
 
-            Renderer renderer = ResolveSurfaceRenderer(collider);
-            if (renderer == null)
+            SurfaceSource source = ResolveSurfaceRenderers(collider, point, ResolvedRenderers);
+            if (ResolvedRenderers.Count == 0)
             {
-                verbose?.Append(" surfaceMat=<no renderer>");
-                return;
+                verbose?.Append(" surfaceMat=<no renderer: ").Append(Describe(source)).Append('>');
+                return new SurfaceRepair(source, SurfaceState.NoRenderer, null, null, false);
             }
 
-            Material[] materials = renderer.sharedMaterials;
-            if (materials == null || materials.Length == 0)
-            {
-                verbose?.Append(" surfaceMat=<none>");
-                return;
-            }
-
+            verbose?.Append(" renderer=").Append(Describe(source));
             bool allowFix = BloodFXBootstrap.EnableDecalsOnRoomMaterials?.Value ?? true;
+            Renderer first = ResolvedRenderers[0];
+            SurfaceState best = SurfaceState.NoMaterials;
+            Material bestMaterial = null;
+            Material hitMaterial = null;
+            SurfaceState hitState = SurfaceState.NoMaterials;
 
-            for (int i = 0; i < materials.Length; i++)
+            for (int r = 0; r < ResolvedRenderers.Count; r++)
             {
-                Material material = materials[i];
-                if (material == null)
-                    continue;
+                ResolvedRenderers[r].GetSharedMaterials(RoomMaterialScratch);
+                int hitSlot = r == 0 && source == SurfaceSource.Self
+                    ? (RoomMaterialScratch.Count == 1 ? 0 : HitSubMesh(collider, first, triangleIndex))
+                    : -1;
 
-                if (verbose != null)
-                    AppendMaterialAudit(verbose, " surfaceMat", material);
+                for (int i = 0; i < RoomMaterialScratch.Count; i++)
+                {
+                    Material material = RoomMaterialScratch[i];
+                    if (material == null)
+                        continue;
 
-                if (!allowFix)
-                    continue;
+                    if (verbose != null)
+                        AppendMaterialAudit(verbose, " surfaceMat", material);
 
-                MakeMaterialReceiveDecals(material, verbose);
+                    SurfaceState state = RepairRoomMaterial(material, allowFix, verbose);
+                    if (i == hitSlot)
+                    {
+                        hitMaterial = material;
+                        hitState = state;
+                    }
+
+                    if (bestMaterial == null || Rank(state) > Rank(best))
+                    {
+                        best = state;
+                        bestMaterial = material;
+                    }
+                }
+
+                RoomMaterialScratch.Clear();
+            }
+
+            ResolvedRenderers.Clear();
+            if (bestMaterial == null)
+                verbose?.Append(" surfaceMat=<none>");
+
+            return hitMaterial != null
+                ? new SurfaceRepair(source, hitState, first, hitMaterial, true)
+                : new SurfaceRepair(source, best, first, bestMaterial, false);
+        }
+
+        /// <summary>Forget the cached bounds-search candidates (round clear: the level they belong to may be gone).</summary>
+        internal static void ResetSurfaceCache()
+        {
+            SurfaceCandidates.Clear();
+            CandidateRenderers.Clear();
+            CandidateBounds.Clear();
+        }
+
+        /// <summary>Lower-case name for Info lines: self, parent, child, bounds, none, disabled or terrain.</summary>
+        internal static string Describe(SurfaceSource source)
+        {
+            switch (source)
+            {
+                case SurfaceSource.Self: return "self";
+                case SurfaceSource.Parent: return "parent";
+                case SurfaceSource.Child: return "child";
+                case SurfaceSource.Bounds: return "bounds";
+                case SurfaceSource.Disabled: return "disabled";
+                case SurfaceSource.Terrain: return "terrain";
+                default: return "none";
+            }
+        }
+
+        /// <summary>Lower-case name for Info lines.</summary>
+        internal static string Describe(SurfaceState state)
+        {
+            switch (state)
+            {
+                case SurfaceState.Receives: return "receives";
+                case SurfaceState.Repaired: return "repaired";
+                case SurfaceState.NoMaterials: return "no-materials";
+                case SurfaceState.Transparent: return "transparent";
+                case SurfaceState.Blocked: return "blocked";
+                case SurfaceState.RepairOff: return "repair-off";
+                case SurfaceState.ItemShielded: return "item-shielded";
+                default: return "no-renderer";
             }
         }
 
         /// <summary>
-        /// A raycast hit reports the collider, not the renderer. Tile geometry usually carries
-        /// both on the same GameObject; fall back outward then inward for split hierarchies.
+        /// A raycast hit reports the collider, not the renderer. Facility tiles carry both on one
+        /// GameObject, so the collider's own enabled renderer is taken when its bounds cover the
+        /// hit point, then the nearest ancestor renderer on the same terms. Anything else (a
+        /// disabled collision-mesh renderer, a helper volume, a split hierarchy) goes to the cached
+        /// bounds search: enabled MeshRenderers under the collider or one of its nearest ancestors
+        /// whose bounds cover the point. A TerrainCollider has no renderer to find and sits under
+        /// outdoor roots too wide to search, so it resolves to <see cref="SurfaceSource.Terrain"/>.
         /// </summary>
-        private static Renderer ResolveSurfaceRenderer(Collider collider)
+        private static SurfaceSource ResolveSurfaceRenderers(Collider collider, Vector3 point, List<Renderer> resolved)
         {
-            Renderer renderer = collider.GetComponent<Renderer>();
-            if (renderer != null)
-                return renderer;
+            resolved.Clear();
+            if (collider is TerrainCollider)
+                return SurfaceSource.Terrain;
 
-            renderer = collider.GetComponentInParent<Renderer>();
-            if (renderer != null)
-                return renderer;
+            Renderer own = collider.GetComponent<Renderer>();
+            if (own != null && own.enabled && Covers(own.bounds, point))
+            {
+                resolved.Add(own);
+                return SurfaceSource.Self;
+            }
 
-            return collider.GetComponentInChildren<Renderer>();
+            Transform parent = collider.transform.parent;
+            Renderer above = parent != null ? parent.GetComponentInParent<Renderer>() : null;
+            if (above != null && above.enabled && Covers(above.bounds, point))
+            {
+                resolved.Add(above);
+                return SurfaceSource.Parent;
+            }
+
+            SearchNearbyRenderers(collider, own, point, resolved);
+            if (resolved.Count > 0)
+                return resolved[0].transform.IsChildOf(collider.transform) ? SurfaceSource.Child : SurfaceSource.Bounds;
+
+            return own != null && !own.enabled ? SurfaceSource.Disabled : SurfaceSource.None;
+        }
+
+        private static void SearchNearbyRenderers(Collider collider, Renderer own, Vector3 point, List<Renderer> resolved)
+        {
+            int key = collider.GetInstanceID();
+            if (!SurfaceCandidates.TryGetValue(key, out CandidateSpan span) || span.Collider != collider)
+            {
+                span = CacheCandidates(collider, own);
+                SurfaceCandidates[key] = span;
+            }
+
+            int end = span.Start + span.Count;
+            for (int i = span.Start; i < end && resolved.Count < MaxResolvedRenderers; i++)
+            {
+                if (!Covers(CandidateBounds[i], point))
+                    continue;
+
+                Renderer candidate = CandidateRenderers[i];
+                if (candidate != null && candidate.enabled)
+                    resolved.Add(candidate);
+            }
+        }
+
+        /// <summary>
+        /// Once per collider: the enabled MeshRenderers whose bounds meet the collider's, from the
+        /// collider's own subtree outward to <see cref="SurfaceSearchDepth"/> ancestors, stopping at
+        /// the first level that has any. The climb stops below a scene root and below an ancestor
+        /// with more than <see cref="SurfaceSearchMaxChildren"/> direct children, so an outdoor
+        /// environment root is never enumerated. Every hit on the collider lies inside its bounds, so
+        /// a renderer covering one must be among these when it sits under a searched level. Kept with
+        /// their bounds (room geometry does not move), so later hits test the point without touching
+        /// the hierarchy.
+        /// </summary>
+        private static CandidateSpan CacheCandidates(Collider collider, Renderer own)
+        {
+            if (SurfaceCandidates.Count >= MaxCachedColliders || CandidateRenderers.Count + MaxSurfaceCandidates > MaxCachedCandidates)
+                ResetSurfaceCache();
+
+            int start = CandidateRenderers.Count;
+            Bounds area = collider.bounds;
+            area.Expand(SurfaceBoundsMargin * 2f);
+            Transform root = collider.transform;
+            for (int depth = 0; depth <= SurfaceSearchDepth; depth++)
+            {
+                root.GetComponentsInChildren(false, SearchScratch);
+                for (int i = 0; i < SearchScratch.Count && CandidateRenderers.Count - start < MaxSurfaceCandidates; i++)
+                {
+                    MeshRenderer renderer = SearchScratch[i];
+                    if (renderer == null || renderer == own || !renderer.enabled)
+                        continue;
+
+                    Bounds bounds = renderer.bounds;
+                    if (!area.Intersects(bounds))
+                        continue;
+
+                    CandidateRenderers.Add(renderer);
+                    CandidateBounds.Add(bounds);
+                }
+
+                SearchScratch.Clear();
+                if (CandidateRenderers.Count > start)
+                    break;
+
+                Transform up = root.parent;
+                if (up == null || up.parent == null || up.childCount > SurfaceSearchMaxChildren)
+                    break;
+
+                root = up;
+            }
+
+            return new CandidateSpan(collider, start, CandidateRenderers.Count - start);
+        }
+
+        private static bool Covers(Bounds bounds, Vector3 point)
+        {
+            Vector3 min = bounds.min;
+            Vector3 max = bounds.max;
+            return point.x >= min.x - SurfaceBoundsMargin && point.x <= max.x + SurfaceBoundsMargin
+                && point.y >= min.y - SurfaceBoundsMargin && point.y <= max.y + SurfaceBoundsMargin
+                && point.z >= min.z - SurfaceBoundsMargin && point.z <= max.z + SurfaceBoundsMargin;
+        }
+
+        /// <summary>
+        /// The material slot of the sub-mesh a MeshCollider hit landed on, when the collider and the
+        /// renderer share one mesh (facility tiles put floor, wall and ceiling in one); -1 otherwise.
+        /// Reads sub-mesh ranges only, never vertex or index data.
+        /// </summary>
+        private static int HitSubMesh(Collider collider, Renderer renderer, int triangleIndex)
+        {
+            if (triangleIndex < 0 || !(collider is MeshCollider meshCollider))
+                return -1;
+
+            Mesh mesh = meshCollider.sharedMesh;
+            MeshFilter filter = renderer.GetComponent<MeshFilter>();
+            if (mesh == null || filter == null || filter.sharedMesh != mesh)
+                return -1;
+
+            try
+            {
+                long index = (long)triangleIndex * 3;
+                for (int s = 0; s < mesh.subMeshCount; s++)
+                {
+                    if (mesh.GetTopology(s) != MeshTopology.Triangles)
+                        return -1;
+
+                    long first = mesh.GetIndexStart(s);
+                    if (index >= first && index < first + mesh.GetIndexCount(s))
+                        return s;
+                }
+            }
+            catch (UnityException)
+            {
+                // A mesh that refuses even its sub-mesh table: report the renderer's best state instead.
+            }
+
+            return -1;
+        }
+
+        /// <summary>One room material's state after the once-per-material repair.</summary>
+        private static SurfaceState RepairRoomMaterial(Material material, bool allowFix, StringBuilder verbose)
+        {
+            if (ShieldedMaterials.Contains(material.GetInstanceID()))
+            {
+                verbose?.Append(" [skipped: item-shielded]");
+                return SurfaceState.ItemShielded;
+            }
+
+            bool received = ClassifyDecalReception(material, out _) == DecalReception.OpaqueDecalBand;
+            if (allowFix && !received)
+                MakeMaterialReceiveDecals(material, verbose);
+
+            DecalReception after = ClassifyDecalReception(material, out _);
+            if (after == DecalReception.OpaqueDecalBand)
+                return received ? SurfaceState.Receives : SurfaceState.Repaired;
+            if (after == DecalReception.Transparent)
+                return SurfaceState.Transparent;
+
+            return allowFix ? SurfaceState.Blocked : SurfaceState.RepairOff;
+        }
+
+        /// <summary>Which of two material states describes a multi-material surface better: receiving wins.</summary>
+        private static int Rank(SurfaceState state)
+        {
+            switch (state)
+            {
+                case SurfaceState.Repaired: return 6;
+                case SurfaceState.Receives: return 5;
+                case SurfaceState.Transparent: return 4;
+                case SurfaceState.RepairOff: return 3;
+                case SurfaceState.Blocked: return 2;
+                case SurfaceState.ItemShielded: return 1;
+                default: return 0;
+            }
+        }
+
+        private readonly struct CandidateSpan
+        {
+            internal readonly Collider Collider;
+            internal readonly int Start;
+            internal readonly int Count;
+
+            internal CandidateSpan(Collider collider, int start, int count)
+            {
+                Collider = collider;
+                Start = start;
+                Count = count;
+            }
         }
 
         private static void MakeMaterialReceiveDecals(Material material, StringBuilder verbose)
@@ -488,40 +770,208 @@ namespace Y4NGZCompany.Experience.BloodFX
             return reception;
         }
 
-        // ---------------------------------------------------------- decal layers (a)
+        // ------------------------------------- player and corpse receivers (#1301)
 
         /// <summary>
-        /// Give the damaged player's body renderers the body decal layer bit so a
-        /// layer-restricted projector can still reach the suit. No-op when the pipeline
-        /// does not support decal layers.
+        /// Make the four player renderers able to show body wounds. Vanilla suits already receive
+        /// decals as authored (HDRP/Lit, queue 2225, _SupportDecals 1), so for them this only
+        /// classifies and changes nothing. A slot that does not receive is repaired on a copy made for
+        /// that renderer, never on the shared suit material every player and the suit rack read.
+        ///
+        /// Runs on every wound (no allocation unless a slot needs a copy) and after
+        /// <c>UnlockableSuit.SwitchSuitForPlayer</c>, which assigns the shared suit material straight
+        /// over whatever slot 0 held, a copy of ours included.
         /// </summary>
-        internal static void EnsurePlayerDecalLayer(PlayerControllerB player)
+        internal static void EnsurePlayerReceivesDecals(PlayerControllerB player)
         {
-            if (player == null || !BodyDecalLayerIsolationActive)
-                return;
-            if (!DecalLayeredPlayers.Add(player.GetInstanceID()))
+            if (player == null)
                 return;
 
-            ApplyLayerBit(player.thisPlayerModel);
-            ApplyLayerBit(player.thisPlayerModelLOD1);
-            ApplyLayerBit(player.thisPlayerModelLOD2);
-
-            BloodFXBootstrap.Trace(
-                $"decal layer: player='{SafeName(player)}' body renderers now include DecalLayer7 (bit 0x80).");
+            ReleaseOrphanedMaterials();
+            RepairRenderer(player.thisPlayerModel, "thisPlayerModel", false);
+            RepairRenderer(player.thisPlayerModelLOD1, "thisPlayerModelLOD1", false);
+            RepairRenderer(player.thisPlayerModelLOD2, "thisPlayerModelLOD2", false);
+            RepairRenderer(player.thisPlayerModelArms, "thisPlayerModelArms", false);
         }
 
-        private static void ApplyLayerBit(Renderer renderer)
+        /// <summary>
+        /// The corpse counterpart of <see cref="EnsurePlayerReceivesDecals"/>. Must run after
+        /// <c>DeadBodyInfo.Start</c>: that is where the corpse gets its suit material and where its
+        /// renderingLayerMask is overwritten (DeadBodyInfo.cs:164-171). The renderer lookup is the one
+        /// vanilla uses there.
+        /// </summary>
+        internal static void EnsureCorpseReceivesDecals(DeadBodyInfo body)
+        {
+            if (body == null)
+                return;
+
+            SkinnedMeshRenderer renderer = body.GetComponentInChildren<SkinnedMeshRenderer>();
+            if (renderer == null)
+                return;
+
+            ReleaseOrphanedMaterials();
+            RepairRenderer(renderer, "corpse", true);
+        }
+
+        /// <summary>
+        /// <c>StartOfRound.ReviveDeadPlayers</c> destroys every corpse in the same call, so their copies
+        /// go now. Object.Destroy is deferred to the end of the frame for both, so no corpse ever
+        /// renders with a destroyed material.
+        /// </summary>
+        internal static void ReleaseCorpseMaterials()
+        {
+            for (int i = OwnedMaterials.Count - 1; i >= 0; i--)
+            {
+                if (OwnedMaterials[i].Corpse)
+                    ReleaseOwnedAt(i);
+            }
+        }
+
+        /// <summary>
+        /// Copy-on-repair for one renderer. Only a slot that classifies as not receiving AND uses
+        /// HDRP/Lit is copied: <see cref="ApplyDecalReception"/> is written against HDRP/Lit's
+        /// properties and render-queue bands. Transparent materials (SuitManMat) and other shaders
+        /// (model-replacement suits) are logged once per (renderer, shader) and left untouched; a
+        /// (renderer, material) pair found unsupported or unrepairable is skipped until the next
+        /// round clear. The copy is assigned through a copy of the sharedMaterials array, so the other
+        /// slots keep their shared materials.
+        /// </summary>
+        private static void RepairRenderer(Renderer renderer, string label, bool corpse)
         {
             if (renderer == null)
                 return;
 
-            renderer.renderingLayerMask |= BodyDecalLayerBit;
+            renderer.GetSharedMaterials(SlotScratch);
+            Material[] assigned = null;
+            long rendererKey = (long)renderer.GetInstanceID() << 32;
+
+            for (int slot = 0; slot < SlotScratch.Count; slot++)
+            {
+                Material material = SlotScratch[slot];
+                if (material == null || IsOwnedCopy(material))
+                    continue;
+
+                long slotKey = rendererKey | (uint)material.GetInstanceID();
+                if (SkippedReceiverSlots.Contains(slotKey))
+                    continue;
+
+                DecalReception reception = ClassifyDecalReception(material, out int queue);
+                if (reception == DecalReception.OpaqueDecalBand)
+                    continue;
+
+                if (reception == DecalReception.Transparent || material.shader == null
+                    || material.shader.name != HdrpLitShaderName)
+                {
+                    SkippedReceiverSlots.Add(slotKey);
+                    LogUnsupportedReceiver(
+                        renderer,
+                        material,
+                        label,
+                        reception == DecalReception.Transparent ? $"transparent (queue {queue})" : "not HDRP/Lit");
+                    continue;
+                }
+
+                var copy = new Material(material) { name = material.name + " (BloodFX decals)" };
+                ApplyDecalReception(copy);
+                if (ClassifyDecalReception(copy, out _) != DecalReception.OpaqueDecalBand)
+                {
+                    Object.Destroy(copy);
+                    SkippedReceiverSlots.Add(slotKey);
+                    LogUnsupportedReceiver(renderer, material, label, $"not repairable (queue {queue})");
+                    continue;
+                }
+
+                if (assigned == null)
+                    assigned = SlotScratch.ToArray();
+                assigned[slot] = copy;
+                OwnedMaterials.Add(new OwnedMaterial(renderer, slot, copy, corpse));
+
+                BloodFXBootstrap.Trace(
+                    $"receiver repair: {label} '{renderer.name}' slot {slot} material '{material.name}' "
+                    + $"queue {queue} -> per-renderer copy at queue {copy.renderQueue}.");
+            }
+
+            SlotScratch.Clear();
+            if (assigned != null)
+                renderer.sharedMaterials = assigned;
+        }
+
+        private static bool IsOwnedCopy(Material material)
+        {
+            for (int i = 0; i < OwnedMaterials.Count; i++)
+            {
+                if (OwnedMaterials[i].Copy == material)
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Destroy every copy that no renderer shows any more: its renderer is gone, or something
+        /// (a suit switch, the join-time suit sync) assigned another material over its slot.
+        /// </summary>
+        private static void ReleaseOrphanedMaterials()
+        {
+            for (int i = OwnedMaterials.Count - 1; i >= 0; i--)
+            {
+                OwnedMaterial owned = OwnedMaterials[i];
+                if (owned.Renderer == null)
+                {
+                    ReleaseOwnedAt(i);
+                    continue;
+                }
+
+                owned.Renderer.GetSharedMaterials(SlotScratch);
+                bool installed = owned.Slot < SlotScratch.Count && SlotScratch[owned.Slot] == owned.Copy;
+                SlotScratch.Clear();
+                if (!installed)
+                    ReleaseOwnedAt(i);
+            }
+        }
+
+        private static void ReleaseOwnedAt(int index)
+        {
+            Material copy = OwnedMaterials[index].Copy;
+            OwnedMaterials.RemoveAt(index);
+            if (copy != null)
+                Object.Destroy(copy);
+        }
+
+        private static void LogUnsupportedReceiver(Renderer renderer, Material material, string label, string reason)
+        {
+            Shader shader = material.shader;
+            long key = ((long)renderer.GetInstanceID() << 32) | (uint)(shader != null ? shader.GetInstanceID() : 0);
+            if (!UnsupportedReceivers.Add(key))
+                return;
+
+            BloodFXBootstrap.Log?.LogInfo(
+                $"[Y4NGZCompany.BloodFX] Body blood cannot show on {label} '{renderer.name}': material "
+                + $"'{material.name}' (shader '{(shader != null ? shader.name : "<null>")}') is {reason}; "
+                + "left untouched.");
+        }
+
+        private readonly struct OwnedMaterial
+        {
+            internal readonly Renderer Renderer;
+            internal readonly int Slot;
+            internal readonly Material Copy;
+            internal readonly bool Corpse;
+
+            internal OwnedMaterial(Renderer renderer, int slot, Material copy, bool corpse)
+            {
+                Renderer = renderer;
+                Slot = slot;
+                Copy = copy;
+                Corpse = corpse;
+            }
         }
 
         internal static void ResetPlayerState()
         {
             AuditedPlayers.Clear();
-            DecalLayeredPlayers.Clear();
+            SkippedReceiverSlots.Clear();
+            ReleaseOrphanedMaterials();
         }
 
         // ------------------------------------------------------------- audit (task 1)
@@ -631,7 +1081,6 @@ namespace Y4NGZCompany.Experience.BloodFX
         [HarmonyPostfix]
         private static void StartOfRoundStartPostfix()
         {
-            BloodFXDecalSurfaces.Probe();
             BloodFXDecalSurfaces.SweepItemPrefabs();
         }
 

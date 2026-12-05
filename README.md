@@ -2,83 +2,60 @@
 
 ![About Y4NGZ](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/about-y4ngz.png)
 
-I am Y4NGZ, an up and coming rapper out of NYC/Detroit. All of my mods are
-inspired by the music I write. If you are interested in knowing more about me,
-check out my SoundCloud: https://soundcloud.com/y4ngz
+<p align="center"><a href="https://soundcloud.com/y4ngz"><img src="https://img.shields.io/badge/SoundCloud-FF5500?style=for-the-badge&amp;logo=soundcloud&amp;logoColor=white" alt="Y4NGZ on SoundCloud"></a>&nbsp;&nbsp;&nbsp;<a href="https://www.youtube.com/@marylandcollective3007"><img src="https://img.shields.io/badge/YouTube-FF0000?style=for-the-badge&amp;logo=youtube&amp;logoColor=white" alt="Y4NGZ on YouTube"></a>&nbsp;&nbsp;&nbsp;<a href="https://www.instagram.com/officialy4ngz/"><img src="https://img.shields.io/badge/Instagram-E4405F?style=for-the-badge&amp;logo=instagram&amp;logoColor=white" alt="Y4NGZ on Instagram"></a>&nbsp;&nbsp;&nbsp;<a href="https://x.com/TheKiddY4ngz"><img src="https://img.shields.io/badge/X-000000?style=for-the-badge&amp;logo=x&amp;logoColor=white" alt="Y4NGZ on X"></a></p>
+
+I am **Y4NGZ**, an up and coming rapper out of NYC/Detroit. All of my mods are inspired by the music I write. I want to thank all of you in the Lethal Company Modding Community for your kind words and support of all of my music. Without you I would never have been able to accomplish my dream of becoming a full time musician. I will be touring across the global southern hemisphere in Summer 2027. Dates and cities TBA. If there is somewhere you want me to visit please contact me on my [Soundcloud](https://soundcloud.com/y4ngz).
 
 ## Generative AI usage
 
-The entire code base of this mod was created with generative AI. Assets are
-free, licensed, paid for, or generated with AI tools. If you do not wish to play
+The entire code base of this mod was created with generative AI. Assets are  
+free, licensed, paid for, or generated with AI tools. If you do not wish to play  
 with AI-generated content, do not install this mod.
 
-## What BloodVFX does
+## ![Features](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/strip-features.png)
 
-Vanilla blood is a short-lived flat effect. BloodVFX replaces it with blood that lands on
-nearby walls and floors, stays on a wounded body, and pools where a body falls. It changes
-visuals only. Damage and combat work exactly as before.
+### What BloodVFX does
 
-![BloodVFX gameplay preview 1](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/y4ngzbloodfx/BloodVFX.gif)
+BloodVFX adds blood effects to hits, wounds and deaths. It also hides the vanilla blood pools by default (`Replace Vanilla Blood`).
 
-## Requirements
+### Wounds and splatter
 
-Your mod manager installs these automatically:
+Blood stays on a player's body after a hit. Walls and floors near a hit get blood, mostly in the direction of the hit. A death leaves a pool on the floor below the player where they die.
 
-- **BepInExPack**
+![Hits throwing blood onto the wall and floor, then the wounded player walking off](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/y4ngzbloodfx/wounds-splatter.webp)
 
-## What you get
+---
 
-- **Player wounds** - blood sticks to the player's body and stays on it through movement and
-  ragdoll. It lasts through healing and clears on respawn or at round end.
-- **World splatter** - nearby walls, floors and props get blood in the direction of the hit.
-- **Death pools** - a death can leave a puddle where the body lands.
-- **Creature and finisher blood** - supported mods can put blood on creature bodies and during
-  finishers.
-- **No clutter build-up** - each kind of blood has a cap. Past it, the oldest decal fades out.
+### Gib deaths
 
-BloodVFX adds no items or enemies. Each player sees the blood only if they have it
-installed, so install it on every client for the whole crew to see the same thing.
+The host's `Gore Deaths` setting, the cause of death and the speed the body is launched at decide whether a body bursts or loses limbs. A burst throws limbs and flesh chunks, and blood splatters the walls and floors around it.
 
-![BloodVFX gameplay preview 2](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/y4ngzbloodfx/BloodVFX1.gif)
+![A player bursting into limbs and blood against the ship wall](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/y4ngzbloodfx/gib-burst.webp)
 
-## Gibs and footprints
+An Eyeless Dog can tear a limb or two off while it shakes the body.
 
-Fatal blasts scatter limbs, torso pieces and flesh chunks, with splatter on nearby walls and floors.
-The head stays scannable; bring it aboard and the death counts as a recovered body.
-Every distinct hit leaves readable blood on the body, and wounds follow the body into ragdoll.
-Wounds and fresh blood pools leave a short trail of bloody footprints that fades away.
+![BloodVFX Eyeless Dog partial gib preview](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/y4ngzbloodfx/bloodvfx-eyeless-dog.webp)
 
-## Configuration
+### Asset credits
 
-The configuration file is `BepInEx/config/com.y4ngz.bloodfx.cfg`. It has a master `Enabled`
-switch, decal caps for walls and floors, player bodies, creature bodies and finishers, an
-intensity multiplier, the decal fade time, the maximum viewing distance for new blood, and a
-switch to hide the game's own blood pools. `Enable Bundy Damage Blood` turns off blood on
-Bundy while keeping the rest.
-`Max Blood Events Per Second` limits how often one player can bleed from rapid damage.
-`Enable Decals On Room Materials` lets blood show on interior walls and tiles.
-`Gib Deaths Enabled` (host) turns gib deaths on or off.
-`Gib Death Causes` (host) picks which causes of death gib; the default is Blast.
-`Bloody Footprints Enabled` turns the bloody footprint trails on or off.
+- [https://assetstore.unity.com/packages/vfx/particles/spells/realistic-blood-vfx-blood-effects-blood-blood-vfx-334130](https://assetstore.unity.com/packages/vfx/particles/spells/realistic-blood-vfx-blood-effects-blood-blood-vfx-334130)
 
-## Compatibility
-
-Independent installation: BloodVFX needs only the libraries listed under Requirements. The
-other Y4NGZ packages are optional companions - install any combination and each one lights up
-its extra behavior.
+## ![Compatibility](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/strip-compatibility.png)
 
 | Mod | What it adds |
 | --- | --- |
-| **Contracted** | The Stranger bleeds when he is hit, and his chainsaw finishers leave BloodVFX gore. |
+| **Better Armory** | Organic creatures bleed red or green where its shots land, depending on the creature. Its chainsaw adds blood gushes and slashes when it cuts. |
+| **Contracted** | The Stranger's chainsaw finisher sprays blood and stains the victim and the Stranger. Blood also shows on the Stranger when he takes damage. |
+| **Y4NGZUI** | Blood from gore near you splashes onto your visor. It has its own `Visor Blood` and `Visor Blood Splash` settings. |
+| **Anomalies** | The Crooked Choir sprays blood from the pipes on its back when it feeds. The Harmonic splatters green blood when it dies. |
 
-## Asset credits
+## ![Bugs](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/strip-bugs.png)
 
-- https://assetstore.unity.com/packages/vfx/particles/spells/realistic-blood-vfx-blood-effects-blood-blood-vfx-334130
+Report bugs at [https://github.com/y4ngz313/BloodVFX/issues](https://github.com/y4ngz313/BloodVFX/issues).
 
-## GitHub
+## ![More music by Y4NGZ](https://raw.githubusercontent.com/y4ngz313/Y4NGZMedia/main/shared/strip-more-music.png)
 
-Source code: https://github.com/y4ngz313/BloodVFX
-
-## Bugs
-
-Report bugs at https://github.com/y4ngz313/BloodVFX/issues.
+- **[purgatory](https://soundcloud.com/y4ngz/purgatory)**: wrote it in a waiting room. felt right.
+- **[Rap Rap Rap](https://soundcloud.com/ethan-aa/rap-rap-rap)**: 49 seconds from 2017. I wrote this in a basement in Provo, Utah while on a mission.
+- **[Black Tattoos](https://soundcloud.com/y4ngz/blacktattoos)**: newest one up. i played it back about forty times the night i finished it.
+- **[NYC313](https://soundcloud.com/y4ngz/nyc313)**: two cities in one title because i couldn't pick. still can't.

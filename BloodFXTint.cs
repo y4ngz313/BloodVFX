@@ -16,11 +16,15 @@ namespace Y4NGZCompany.Experience.BloodFX
     /// bit; only the species that bleed something else pay for a tint. That asymmetry is deliberate:
     /// the red path is the one with an in-game verdict behind it and it should stay byte-identical.
     ///
-    /// <b>Particles and decals need completely different mechanisms.</b> A ParticleSystem's start
-    /// colour is a per-instance struct write, free and reversible (see
-    /// <c>BloodFXAssets.PooledParticle</c>). An HDRP <see cref="DecalProjector"/> is drawn by the
-    /// decal system rather than by a <c>Renderer</c>, so a <c>MaterialPropertyBlock</c> does nothing
-    /// at all and the only lever is the material itself — which is why this file exists.
+    /// <b>Particles and decals need different mechanisms.</b> Every shipped blood particle system
+    /// renders with Shader_LiquidBase, a graph with no Vertex Color node: a ParticleSystem's start
+    /// colour never reaches the pixel, and the red comes from the material's <c>_MainColor</c> and
+    /// <c>_SecondaryColor</c>. Particles therefore take a per-renderer <c>MaterialPropertyBlock</c>
+    /// on those two properties, which shares nothing with any other renderer and costs no batching
+    /// (a ParticleSystemRenderer is never SRP-Batcher compatible). An HDRP <see cref="DecalProjector"/>
+    /// is drawn by the decal system rather than by a <c>Renderer</c>, so a block does nothing at all
+    /// there and the only lever is the material itself, which is why decals still need the cached
+    /// tinted material below.
     /// </summary>
     internal static class BloodFXTint
     {
@@ -32,14 +36,18 @@ namespace Y4NGZCompany.Experience.BloodFX
         private const string SpecularColorProperty = "_SpecularColor";
 
         /// <summary>
-        /// How the two derived colours follow the main one. These are not taste — they are read off
-        /// the shipped red material and inverted: <c>_MainColor</c> (1,0,0), <c>_SecondaryColor</c>
-        /// (0.509,0,0) = main x 0.51, <c>_SpecularColor</c> (1,0.7,0.7) = Lerp(main, white, 0.7).
-        /// Feeding pure red back through both reproduces the authored values exactly, which is what
-        /// makes this a generalisation of the authored look rather than a second opinion about it.
+        /// The colours a pack VFX Graph exposes (#1439 W9-D1): the wound set's four graphs draw their
+        /// red from these, through Shader_LiquidBase, over greyscale masks. All three move under a
+        /// tint, the highlight too, because the authored highlight (1,0.78,0.75) is itself a pale red.
         /// </summary>
-        private const float SecondaryFactor = 0.51f;
-        private const float SpecularWhiteMix = 0.7f;
+        internal static readonly string[] GraphColorProperties = { "BloodColorMain", "BloodColorSecondary", "BloodSpecularColor" };
+
+        private static readonly int[] GraphColorIds =
+        {
+            Shader.PropertyToID(GraphColorProperties[0]),
+            Shader.PropertyToID(GraphColorProperties[1]),
+            Shader.PropertyToID(GraphColorProperties[2]),
+        };
 
         /// <summary>
         /// One instanced material per (source material, tint) pair, for the lifetime of the session.
@@ -54,7 +62,148 @@ namespace Y4NGZCompany.Experience.BloodFX
         /// <summary>Whether a tint asks for anything at all. See the alpha sentinel above.</summary>
         internal static bool IsTinted(Color tint)
         {
-            return tint.a > 0f;
+            return BloodFXTintRule.IsTinted(tint.a);
+        }
+
+        /// <summary>
+        /// The particle graph's two blood colours. <c>_SpecularColor</c> is left alone on purpose:
+        /// in Shader_LiquidBase it is the shader's warm-white highlight added on top, not a blood hue,
+        /// and tinting it would grey or colour the gloss of every species.
+        /// </summary>
+        private static readonly int MainColorId = Shader.PropertyToID(MainColorProperty);
+        private static readonly int SecondaryColorId = Shader.PropertyToID(SecondaryColorProperty);
+
+        /// <summary>
+        /// One block for every particle renderer, created on the first tinted play (main thread).
+        /// Reuse is safe because <c>SetPropertyBlock</c> copies the values into the renderer; the
+        /// block is cleared before each write so one renderer's colours never reach the next.
+        /// </summary>
+        private static MaterialPropertyBlock _particleBlock;
+
+        /// <summary>(material, tint) keys already traced, so a verbose session logs each colour once.</summary>
+        private static readonly HashSet<long> TracedParticleTints = new HashSet<long>();
+
+        /// <summary>
+        /// Tint a particle renderer through its property block: each of <c>_MainColor</c> and
+        /// <c>_SecondaryColor</c> the material has becomes its authored colour moved by
+        /// <see cref="BloodFXTintRule.TintAuthoredColor"/>, keeping the authored alpha.
+        ///
+        /// False, writing nothing, when the renderer or its material is missing, the tint is the
+        /// "authored" sentinel, or the material has neither property; a future particle shader with
+        /// different inputs then draws its authored colour rather than a block it ignores. Allocates
+        /// nothing past the first call, except the once-per-colour trace while verbose logging is on.
+        /// </summary>
+        internal static bool ApplyParticleTint(ParticleSystemRenderer renderer, Color tint)
+        {
+            if (renderer == null || !IsTinted(tint))
+                return false;
+
+            Material source = renderer.sharedMaterial;
+            if (source == null)
+                return false;
+
+            bool hasMain = source.HasProperty(MainColorId);
+            bool hasSecondary = source.HasProperty(SecondaryColorId);
+            if (!hasMain && !hasSecondary)
+                return false;
+
+            if (_particleBlock == null)
+                _particleBlock = new MaterialPropertyBlock();
+
+            _particleBlock.Clear();
+            Color main = default;
+            Color secondary = default;
+            if (hasMain)
+            {
+                main = TintParticleColor(source.GetColor(MainColorId), tint);
+                _particleBlock.SetColor(MainColorId, main);
+            }
+
+            if (hasSecondary)
+            {
+                secondary = TintParticleColor(source.GetColor(SecondaryColorId), tint);
+                _particleBlock.SetColor(SecondaryColorId, secondary);
+            }
+
+            renderer.SetPropertyBlock(_particleBlock);
+
+            if (BloodFXBootstrap.Verbose && TracedParticleTints.Add(Key(source, tint)))
+            {
+                BloodFXBootstrap.Trace(
+                    $"particle tint source='{source.name}' tint=({tint.r:0.##},{tint.g:0.##},{tint.b:0.##}) "
+                    + $"main={FormatParticleColor(hasMain, main)} secondary={FormatParticleColor(hasSecondary, secondary)} "
+                    + $"renderer='{renderer.gameObject.name}'.");
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Remove a particle renderer's property block. Null removes the block outright, so the
+        /// renderer draws its shared material exactly as authored again.
+        /// </summary>
+        internal static void ClearParticleTint(ParticleSystemRenderer renderer)
+        {
+            if (renderer != null)
+                renderer.SetPropertyBlock(null);
+        }
+
+        private static Color TintParticleColor(Color authored, Color tint)
+        {
+            BloodFXTintRule.TintAuthoredColor(
+                authored.r, authored.g, authored.b, tint.r, tint.g, tint.b, out float r, out float g, out float b);
+            return new Color(r, g, b, authored.a);
+        }
+
+        private static string FormatParticleColor(bool present, Color color)
+        {
+            return present ? $"({color.r:0.###},{color.g:0.###},{color.b:0.###})" : "none";
+        }
+
+        /// <summary>
+        /// Read a graph instance's authored <see cref="GraphColorProperties"/> into
+        /// <paramref name="authored"/> (length 3). Call it on a fresh instance, before any tint has
+        /// overridden them. False when the graph lacks one of them.
+        /// </summary>
+        internal static bool ReadGraphColors(UnityEngine.VFX.VisualEffect effect, Vector4[] authored)
+        {
+            for (int i = 0; i < GraphColorIds.Length; i++)
+            {
+                if (!effect.HasVector4(GraphColorIds[i]))
+                    return false;
+
+                authored[i] = effect.GetVector4(GraphColorIds[i]);
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Tint a pack graph (#1439 W9-D1): each of its three colours becomes its authored value
+        /// moved by <see cref="BloodFXTintRule.TintAuthoredColor"/>, keeping the authored alpha, as
+        /// an override on this instance only. No-op for the "authored" sentinel. Allocates nothing.
+        /// </summary>
+        internal static void ApplyGraphTint(UnityEngine.VFX.VisualEffect effect, Vector4[] authored, Color tint)
+        {
+            if (effect == null || !IsTinted(tint))
+                return;
+
+            for (int i = 0; i < GraphColorIds.Length; i++)
+            {
+                Vector4 a = authored[i];
+                BloodFXTintRule.TintAuthoredColor(a.x, a.y, a.z, tint.r, tint.g, tint.b, out float r, out float g, out float b);
+                effect.SetVector4(GraphColorIds[i], new Vector4(r, g, b, a.w));
+            }
+        }
+
+        /// <summary>Drop a graph's colour overrides, so it draws its authored colours again.</summary>
+        internal static void ClearGraphTint(UnityEngine.VFX.VisualEffect effect)
+        {
+            if (effect == null)
+                return;
+
+            for (int i = 0; i < GraphColorIds.Length; i++)
+                effect.ResetOverride(GraphColorIds[i]);
         }
 
         /// <summary>
@@ -110,10 +259,17 @@ namespace Y4NGZCompany.Experience.BloodFX
             };
 
             SetHue(instanced, MainColorProperty, tint);
-            SetHue(instanced, SecondaryColorProperty, tint * SecondaryFactor);
-            SetHue(instanced, SpecularColorProperty, Color.Lerp(tint, Color.white, SpecularWhiteMix));
+            SetHue(instanced, SecondaryColorProperty, new Color(
+                BloodFXTintRule.DecalSecondaryChannel(tint.r),
+                BloodFXTintRule.DecalSecondaryChannel(tint.g),
+                BloodFXTintRule.DecalSecondaryChannel(tint.b)));
+            SetHue(instanced, SpecularColorProperty, new Color(
+                BloodFXTintRule.DecalSpecularChannel(tint.r),
+                BloodFXTintRule.DecalSpecularChannel(tint.g),
+                BloodFXTintRule.DecalSpecularChannel(tint.b)));
 
             Instances[key] = instanced;
+            BloodFXBloodShine.TrackCopy(source, instanced);
             BloodFXBootstrap.Trace(
                 $"tint material created source='{source.name}' "
                 + $"tint=({tint.r:0.##},{tint.g:0.##},{tint.b:0.##}) cached={Instances.Count}.");
